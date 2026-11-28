@@ -66,6 +66,11 @@ function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o
 function broadcast(room) {
   room.seats.forEach((s, i) => { if (s.ws) send(s.ws, publicState(room, i)); });
 }
+const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep"];
+function broadcastAll(room, obj) {
+  room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
+}
+
 function broadcastLobby(room) {
   room.seats.forEach((s) => {
     if (s.ws) send(s.ws, {
@@ -229,6 +234,25 @@ wss.on("connection", (ws) => {
     const room = myRoom;
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
+
+    if (m.t === "chat") {
+      const text = String(m.text || "").trim().slice(0, 200);
+      if (!text) return;
+      const now = Date.now();
+      if (room.lastChatAt && room.lastChatAt[seat] && now - room.lastChatAt[seat] < 300) return;
+      (room.lastChatAt = room.lastChatAt || {})[seat] = now;
+      broadcastAll(room, { t: "chat", seat, name: room.seats[seat].name, text });
+      return;
+    }
+
+    if (m.t === "emote") {
+      if (!EMOTES.includes(m.id)) return;
+      const now = Date.now();
+      if (room.lastEmoteAt && room.lastEmoteAt[seat] && now - room.lastEmoteAt[seat] < 700) return;
+      (room.lastEmoteAt = room.lastEmoteAt || {})[seat] = now;
+      broadcastAll(room, { t: "emote", seat, id: m.id });
+      return;
+    }
 
     if (m.t === "theme") {
       if (seat !== room.hostSeat) return;
