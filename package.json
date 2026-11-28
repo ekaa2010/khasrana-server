@@ -1,0 +1,1 @@
+{"dependencies":{"ws":"^8.18.0"},"description":"خسرانة KHASRANA — online server: private rooms by code for the reversed Egyptian Basra card game","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"khasrana-server","scripts":{"start":"node server.js"},"type":"commonjs","version":"1.0.0"}
