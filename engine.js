@@ -232,7 +232,7 @@ function maybeRedeal(state) {
 
 function newMatch(playerNames) {
   return {
-    deck: [], floor: [],
+    deck: [], floor: [], seen: {},
     players: playerNames.map((name) => ({ name, hand: [], cap: [], basra: 0, basraPts: 0, total: 0 })),
     round: 0, turn: 0, lastCapturer: -1, lastPlayedId: -1, komiTrap: false, over: false,
   };
@@ -251,6 +251,8 @@ function startRound(state) {
   } else {
     dealOpeningFloor(state);
   }
+  state.seen = {};
+  state.floor.forEach((c) => { state.seen[c.id] = true; });
   dealHands(state);
   state.turn = (state.round - 1) % state.players.length;
 }
@@ -299,6 +301,7 @@ function resolvePlay(state, p, cardId, picks) {
   // ---- execute, mirroring the client's doPlay ----
   hand.splice(idx, 1);
   state.lastPlayedId = card.id;
+  if (state.seen) state.seen[card.id] = true;
   const wasTrap = komiTrapActive(state);
   if (wasTrap) { capture = state.floor.slice(); state.komiTrap = false; }
 
@@ -374,4 +377,5 @@ function finishRound(state) {
 module.exports = {
   RANKS, makeDeck, shuffle, isJack, isKomi, isSweeper, forcedCards, isBasraAble,
   komiTrapActive, newMatch, startRound, resolvePlay, finishRound,
+  suggestCapture, canBurnSweeper, partitionable, sweepValues,
 };

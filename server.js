@@ -6,6 +6,8 @@ const http = require("http");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
+const bot = require("./bot");
+const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
 
 const PORT = process.env.PORT || 8080;
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -41,6 +43,7 @@ function publicState(room, viewerSeat) {
     name: p.name, handCount: p.hand.length, capCount: p.cap.length,
     basra: p.basra, basraPts: p.basraPts, total: p.total,
     connected: room.seats[i] ? room.seats[i].connected : false,
+    bot: room.seats[i] ? !!room.seats[i].bot : false,
   }));
   base.yourHand = S.players[viewerSeat] ? S.players[viewerSeat].hand : [];
   base.forced = [];
@@ -59,7 +62,9 @@ function broadcastLobby(room) {
   room.seats.forEach((s) => {
     if (s.ws) send(s.ws, {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
-      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected })),
+      listed: room.listed, botDifficulty: room.botDifficulty,
+      humans: room.seats.filter((x) => x.name && !x.bot).length,
+      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
     });
   });
@@ -74,6 +79,38 @@ function startMatch(room) {
   engine.startRound(room.state);
   room.phase = "playing";
   broadcast(room);
+  maybeBotTurn(room);
+}
+
+// Apply one play (human or bot) and broadcast the result.
+function applyPlay(room, seat, cardId, picks) {
+  const res = engine.resolvePlay(room.state, seat, cardId, picks);
+  if (!res.ok) return res;
+  room.lastEvent = res.event;
+  if (res.roundOver) {
+    room.summary = res.roundOver;
+    room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
+  }
+  broadcast(room);
+  maybeBotTurn(room);
+  return res;
+}
+
+// If the current turn belongs to a computer seat, schedule its move.
+function maybeBotTurn(room) {
+  if (room.phase !== "playing" || !room.state) return;
+  const seat = room.state.turn;
+  if (!room.seats[seat] || !room.seats[seat].bot) return;
+  if (room.botTimer) return;
+  room.botTimer = setTimeout(() => {
+    room.botTimer = null;
+    if (room.phase !== "playing" || !room.state) return;
+    if (!rooms.has(room.code)) return;
+    const cardId = bot.chooseCard(room.state, seat, room.botDifficulty);
+    if (cardId === null) return;
+    applyPlay(room, seat, cardId, null);
+  }, 900 + Math.floor(Math.random() * 600));
+  room.botTimer.unref?.();
 }
 
 const server = http.createServer((req, res) => {
@@ -94,11 +131,24 @@ wss.on("connection", (ws) => {
     try { m = JSON.parse(raw.toString()); } catch { return; }
     const err = (error, code) => send(ws, { t: "error", error, code: code || "err" });
 
+    if (m.t === "list") {
+      const open = [];
+      rooms.forEach((r) => {
+        if (r.phase !== "lobby" || !r.listed) return;
+        const joined = r.seats.filter((s) => s.name).length;
+        if (joined >= r.size) return;
+        open.push({ code: r.code, host: r.seats[r.hostSeat] ? r.seats[r.hostSeat].name : "", size: r.size, joined });
+      });
+      send(ws, { t: "rooms", rooms: open });
+      return;
+    }
+
     if (m.t === "create") {
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
-        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false })),
+        listed: m.listed !== false, botDifficulty: "medium", botTimer: null,
+        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
       room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true };
@@ -141,10 +191,27 @@ wss.on("connection", (ws) => {
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
 
+    if (m.t === "botDifficulty") {
+      if (room.phase !== "lobby" || seat !== room.hostSeat) return;
+      if (BOT_LEVELS.includes(m.level)) { room.botDifficulty = m.level; broadcastLobby(room); }
+      return;
+    }
+
     if (m.t === "start") {
       if (room.phase !== "lobby") return;
       if (seat !== room.hostSeat) return err("صاحب الغرفة بس هو اللي يقدر يبدأ.", "not-host");
-      if (!room.seats.every((s) => s.name)) return err("لسه في كراسي فاضية — استنى لما الغرفة تكمل.", "not-full");
+      if (!room.seats.every((s) => s.name)) {
+        if (m.bots === true) {
+          const humans = room.seats.filter((s) => s.name && !s.bot).length;
+          if (humans < 2) return err("محتاج لاعب تاني حقيقي على الأقل عشان تبدأ بالكمبيوتر.", "need-humans");
+          let bn = 0;
+          room.seats.forEach((s) => {
+            if (!s.name) { bn++; s.name = "كمبيوتر " + bn; s.bot = true; s.connected = true; s.token = null; s.ws = null; }
+          });
+        } else {
+          return err("لسه في كراسي فاضية — استنى لما الغرفة تكمل، أو ابدأ وكمّل الباقي كمبيوتر.", "not-full");
+        }
+      }
       startMatch(room);
       return;
     }
@@ -152,14 +219,8 @@ wss.on("connection", (ws) => {
     if (m.t === "play") {
       if (room.phase !== "playing" || !room.state) return;
       if (room.state.turn !== seat) return err("مش دورك.", "not-turn");
-      const res = engine.resolvePlay(room.state, seat, m.cardId, Array.isArray(m.picks) ? m.picks : null);
+      const res = applyPlay(room, seat, m.cardId, Array.isArray(m.picks) ? m.picks : null);
       if (!res.ok) return err(res.error, res.code);
-      room.lastEvent = res.event;
-      if (res.roundOver) {
-        room.summary = res.roundOver;
-        room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
-      }
-      broadcast(room);
       return;
     }
 
@@ -170,6 +231,7 @@ wss.on("connection", (ws) => {
       engine.startRound(room.state);
       room.phase = "playing";
       broadcast(room);
+      maybeBotTurn(room);
       return;
     }
 
@@ -200,7 +262,7 @@ wss.on("connection", (ws) => {
 
 function handleLeave(room, seat, ws) {
   if (room.phase === "lobby") {
-    room.seats[seat] = { name: null, token: null, ws: null, connected: false };
+    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false };
     if (room.seats.every((s) => !s.name)) { rooms.delete(room.code); return; }
     if (room.hostSeat === seat) room.hostSeat = room.seats.findIndex((s) => s.name);
     broadcastLobby(room);
@@ -214,7 +276,7 @@ function handleLeave(room, seat, ws) {
 
 function scheduleCleanup(room) {
   setTimeout(() => {
-    if (room.seats.every((s) => !s.connected)) rooms.delete(room.code);
+    if (room.seats.every((s) => s.bot || !s.connected)) rooms.delete(room.code);
   }, 30 * 60 * 1000).unref?.();
 }
 
