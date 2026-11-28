@@ -35,6 +35,8 @@ function publicState(room, viewerSeat) {
   const S = room.state;
   const base = {
     t: "state", phase: room.phase, code: room.code, size: room.size, theme: room.theme,
+    turnTime: room.turnTime,
+    turnEndsIn: room.phase === "playing" && room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : null,
     yourSeat: viewerSeat, host: room.hostSeat,
     seats: room.seats.map((s) => ({ name: s.name, connected: s.connected })),
   };
@@ -68,7 +70,7 @@ function broadcastLobby(room) {
   room.seats.forEach((s) => {
     if (s.ws) send(s.ws, {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
-      listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme,
+      listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme, turnTime: room.turnTime,
       humans: room.seats.filter((x) => x.name && !x.bot).length,
       seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
@@ -84,22 +86,51 @@ function startMatch(room) {
   room.lastEvent = null;
   engine.startRound(room.state);
   room.phase = "playing";
+  syncTurn(room);
   broadcast(room);
-  maybeBotTurn(room);
 }
 
-// Apply one play (human or bot) and broadcast the result.
+// Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
 function applyPlay(room, seat, cardId, picks) {
+  if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
+  room.turnEpoch++;
   const res = engine.resolvePlay(room.state, seat, cardId, picks);
   if (!res.ok) return res;
   room.lastEvent = res.event;
   if (res.roundOver) {
     room.summary = res.roundOver;
     room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
+    room.turnDeadline = null;
   }
+  syncTurn(room);
   broadcast(room);
-  maybeBotTurn(room);
   return res;
+}
+
+// After every broadcast: let a bot seat move, and (re)arm the human turn clock.
+function syncTurn(room) {
+  maybeBotTurn(room);
+  armTurnTimer(room);
+}
+
+// The per-turn clock: if a human does not play in time, the computer plays for them.
+function armTurnTimer(room) {
+  if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
+  room.turnDeadline = null;
+  if (room.phase !== "playing" || !room.state) return;
+  const seat = room.state.turn;
+  if (!room.seats[seat] || room.seats[seat].bot) return;
+  const epoch = ++room.turnEpoch;
+  room.turnDeadline = Date.now() + room.turnTime * 1000;
+  room.turnTimer = setTimeout(() => {
+    room.turnTimer = null;
+    if (room.turnEpoch !== epoch || room.phase !== "playing" || !room.state) return;
+    if (!rooms.has(room.code) || room.state.turn !== seat) return;
+    const cardId = bot.chooseCard(room.state, seat, room.botDifficulty);
+    if (cardId === null) return;
+    applyPlay(room, seat, cardId, null);
+  }, room.turnTime * 1000);
+  room.turnTimer.unref?.();
 }
 
 // If the current turn belongs to a computer seat, schedule its move.
@@ -154,6 +185,8 @@ wss.on("connection", (ws) => {
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
         listed: m.listed !== false, botDifficulty: "medium", botTimer: null, theme: cleanTheme(m.theme),
+        turnTime: [10, 20, 30, 60].includes(m.turnTime) ? m.turnTime : 20,
+        turnTimer: null, turnDeadline: null, turnEpoch: 0,
         seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
@@ -245,8 +278,8 @@ wss.on("connection", (ws) => {
       room.lastEvent = null;
       engine.startRound(room.state);
       room.phase = "playing";
+      syncTurn(room);
       broadcast(room);
-      maybeBotTurn(room);
       return;
     }
 
