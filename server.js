@@ -69,7 +69,7 @@ function broadcast(room) {
 }
 const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep",
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
-const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm"];
+const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 function broadcastAll(room, obj) {
   room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
