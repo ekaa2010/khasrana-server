@@ -38,7 +38,7 @@ function publicState(room, viewerSeat) {
     turnTime: room.turnTime,
     turnEndsIn: room.phase === "playing" && room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : null,
     yourSeat: viewerSeat, host: room.hostSeat,
-    seats: room.seats.map((s) => ({ name: s.name, connected: s.connected })),
+    seats: room.seats.map((s) => ({ name: s.name, connected: s.connected, avatar: s.avatar || null })),
   };
   if (!S) return base;
   base.round = S.round;
@@ -52,6 +52,7 @@ function publicState(room, viewerSeat) {
     basra: p.basra, basraPts: p.basraPts, total: p.total,
     connected: room.seats[i] ? room.seats[i].connected : false,
     bot: room.seats[i] ? !!room.seats[i].bot : false,
+    avatar: room.seats[i] ? room.seats[i].avatar || null : null,
   }));
   base.yourHand = S.players[viewerSeat] ? S.players[viewerSeat].hand : [];
   base.forced = [];
@@ -66,7 +67,10 @@ function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o
 function broadcast(room) {
   room.seats.forEach((s, i) => { if (s.ws) send(s.ws, publicState(room, i)); });
 }
-const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep"];
+const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep",
+  "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
+const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm"];
+function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 function broadcastAll(room, obj) {
   room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
 }
@@ -77,7 +81,7 @@ function broadcastLobby(room) {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
       listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme, turnTime: room.turnTime,
       humans: room.seats.filter((x) => x.name && !x.bot).length,
-      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot })),
+      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot, avatar: x.avatar || null })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
     });
   });
@@ -195,7 +199,7 @@ wss.on("connection", (ws) => {
         seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
-      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true };
+      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
       rooms.set(room.code, room);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: 0, token: room.seats[0].token, size });
@@ -209,7 +213,7 @@ wss.on("connection", (ws) => {
       if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
-      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true };
+      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
       broadcastLobby(room);
