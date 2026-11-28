@@ -8,6 +8,12 @@ const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
+const THEME_ID = /^[tc]([1-9]|10)$/;
+function cleanTheme(t) {
+  if (!t || typeof t !== "object") return null;
+  if (!THEME_ID.test(String(t.table || "")) || !THEME_ID.test(String(t.cards || ""))) return null;
+  return { table: String(t.table), cards: String(t.cards) };
+}
 
 const PORT = process.env.PORT || 8080;
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -28,7 +34,7 @@ const cleanName = (n) => String(n || "").trim().slice(0, 20) || "لاعب";
 function publicState(room, viewerSeat) {
   const S = room.state;
   const base = {
-    t: "state", phase: room.phase, code: room.code, size: room.size,
+    t: "state", phase: room.phase, code: room.code, size: room.size, theme: room.theme,
     yourSeat: viewerSeat, host: room.hostSeat,
     seats: room.seats.map((s) => ({ name: s.name, connected: s.connected })),
   };
@@ -62,7 +68,7 @@ function broadcastLobby(room) {
   room.seats.forEach((s) => {
     if (s.ws) send(s.ws, {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
-      listed: room.listed, botDifficulty: room.botDifficulty,
+      listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme,
       humans: room.seats.filter((x) => x.name && !x.bot).length,
       seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
@@ -147,7 +153,7 @@ wss.on("connection", (ws) => {
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
-        listed: m.listed !== false, botDifficulty: "medium", botTimer: null,
+        listed: m.listed !== false, botDifficulty: "medium", botTimer: null, theme: cleanTheme(m.theme),
         seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
@@ -190,6 +196,15 @@ wss.on("connection", (ws) => {
     const room = myRoom;
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
+
+    if (m.t === "theme") {
+      if (seat !== room.hostSeat) return;
+      const th = cleanTheme(m.theme);
+      if (!th) return;
+      room.theme = th;
+      if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
+      return;
+    }
 
     if (m.t === "botDifficulty") {
       if (room.phase !== "lobby" || seat !== room.hostSeat) return;
