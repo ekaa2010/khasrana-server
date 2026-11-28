@@ -254,6 +254,16 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    if (m.t === "rtc") {
+      // WebRTC voice signaling: forward the opaque payload to one roommate.
+      const to = m.to;
+      if (!Number.isInteger(to) || to === seat || to < 0 || to >= room.size) return;
+      const target = room.seats[to];
+      if (!target || !target.ws || target.bot) return;
+      send(target.ws, { t: "rtc", from: seat, data: m.data });
+      return;
+    }
+
     if (m.t === "theme") {
       if (seat !== room.hostSeat) return;
       const th = cleanTheme(m.theme);
