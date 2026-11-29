@@ -120,7 +120,12 @@ function forcedCards(hand, floor) {
   const out = [];
   for (let i = 0; i < hand.length; i++) {
     const c = hand[i];
-    if (isJack(c)) continue; // the Jack never locks your hand
+    if (isJack(c)) {
+      // Mirror trap (rashed, 2026-11-29): a lone Jack on the floor taken by a
+      // Jack is the one forced Jack Basra (30). Otherwise the Jack never locks.
+      if (floor.length === 1 && isJack(floor[0])) out.push(c);
+      continue;
+    }
     if (isKomi(c)) { if (able) out.push(c); continue; }
     if (c.value !== null) { if (partitionable(floor, c.value)) out.push(c); continue; }
     let allSame = true;
@@ -307,8 +312,23 @@ function resolvePlay(state, p, cardId, picks) {
 
   const event = { player: p, card, kind: "trail", captured: 0, isBasra: false, basraPts: 0, wasTrap };
   if (capture && capture.length) {
-    const isBasra = capture.length === state.floor.length && isBasraAble(state.floor);
-    const basraPts = isJack(card) ? 30 : 10;
+    // Basra scoring (corrected by rashed, 2026-11-29): a Jack sweep is ordinary
+    // cards (0) — the only Jack Basra is the lone-floor-Jack mirror taken by a
+    // Jack (30). A Komi sweep of a floor holding a Jack plus other cards is
+    // ordinary too (a Basra must be made by the numbers). The burnt-Komi trap
+    // stays a forced Basra: 10, or 30 when taken with a Jack.
+    let basraPts = 0;
+    if (wasTrap) {
+      basraPts = isJack(card) ? 30 : 10;
+    } else if (isJack(card)) {
+      basraPts = state.floor.length === 1 && isJack(state.floor[0]) ? 30 : 0;
+    } else if (isKomi(card)) {
+      const hasJack = state.floor.some((fc) => isJack(fc));
+      if (!(hasJack && state.floor.length > 1) && capture.length === state.floor.length && isBasraAble(state.floor)) basraPts = 10;
+    } else if (capture.length === state.floor.length && isBasraAble(state.floor)) {
+      basraPts = 10;
+    }
+    const isBasra = basraPts > 0;
     capture.forEach((fc) => {
       const fi = state.floor.indexOf(fc);
       if (fi >= 0) state.floor.splice(fi, 1);

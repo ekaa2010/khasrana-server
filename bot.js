@@ -33,17 +33,33 @@ function holdProb(state, aiIdx, V) {
   return 1 - Math.pow(1 - k / N, h);
 }
 
+// Basra points a capture would actually score under the corrected rules
+// (rashed, 2026-11-29) — mirrors engine.resolvePlay exactly.
+function basraPtsFor(state, card, sugg) {
+  const floor = state.floor;
+  if (!sugg || sugg.length !== floor.length) return 0;
+  if (engine.komiTrapActive(state)) return isJack(card) ? 30 : 10;
+  if (isJack(card)) return floor.length === 1 && isJack(floor[0]) ? 30 : 0;
+  if (isKomi(card)) {
+    const hasJack = floor.some((fc) => isJack(fc));
+    if (hasJack && floor.length > 1) return 0;
+    return engine.isBasraAble(floor) ? 10 : 0;
+  }
+  return engine.isBasraAble(floor) ? 10 : 0;
+}
+
 function scoreCapture(state, difficulty, pIdx, card, sugg) {
   const floor = state.floor;
-  const isB = sugg.length === floor.length && engine.isBasraAble(floor);
+  const bp = basraPtsFor(state, card, sugg);
+  const isB = bp > 0;
   if (difficulty === "medium") {
     let mc = -sugg.length * 7 - 6;
-    if (isB) mc -= isJack(card) ? 45 : 25;
+    if (isB) mc -= bp === 30 ? 45 : 25;
     else if (isSweeper(card)) mc -= 4;
     return mc;
   }
   let cs = -sugg.length * 7 - 6;
-  if (isB) cs -= isJack(card) ? 60 : 30;
+  if (isB) cs -= bp === 30 ? 60 : 30;
   else if (isSweeper(card)) cs -= 6;
   if (engine.sweepValues(floor).length) cs += 11;
   const next = state.players[(pIdx + 1) % state.players.length];
