@@ -38,7 +38,7 @@ function publicState(room, viewerSeat) {
     turnTime: room.turnTime,
     turnEndsIn: room.phase === "playing" && room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : null,
     yourSeat: viewerSeat, host: room.hostSeat,
-    seats: room.seats.map((s) => ({ name: s.name, connected: s.connected, avatar: s.avatar || null })),
+    seats: room.seats.map((s) => ({ name: s.name, connected: s.connected, avatar: s.avatar || null, uid: s.userId || null, photoUrl: s.photoUrl || null })),
   };
   if (!S) return base;
   base.round = S.round;
@@ -53,6 +53,8 @@ function publicState(room, viewerSeat) {
     connected: room.seats[i] ? room.seats[i].connected : false,
     bot: room.seats[i] ? !!room.seats[i].bot : false,
     avatar: room.seats[i] ? room.seats[i].avatar || null : null,
+    uid: room.seats[i] ? room.seats[i].userId || null : null,
+    photoUrl: room.seats[i] ? room.seats[i].photoUrl || null : null,
   }));
   base.yourHand = S.players[viewerSeat] ? S.players[viewerSeat].hand : [];
   base.forced = [];
@@ -71,6 +73,59 @@ const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire"
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
 const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
+
+// ---- Accounts (Supabase): validate player tokens, record match results ----
+// No service key anywhere: tokens are validated against the Auth API and match
+// rows are inserted with each player's own token (RLS allows insert-own only).
+const SB_URL = "https://ooyloaobatemfguiwyew.supabase.co";
+const SB_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
+const tokenCache = new Map();
+async function validateToken(token) {
+  if (!token || typeof token !== "string" || token.length < 20) return null;
+  const hit = tokenCache.get(token);
+  if (hit && hit.exp > Date.now()) return hit.userId;
+  try {
+    const r = await fetch(SB_URL + "/auth/v1/user", { headers: { apikey: SB_ANON, Authorization: "Bearer " + token } });
+    if (!r.ok) return null;
+    const u = await r.json();
+    if (u && u.id) { tokenCache.set(token, { userId: u.id, exp: Date.now() + 5 * 60 * 1000 }); return u.id; }
+  } catch (e) { /* auth service unreachable: play on without an account */ }
+  return null;
+}
+function attachAuth(room, idx, m) {
+  const s = room.seats[idx];
+  if (!s) return;
+  if (typeof m.photoUrl === "string" && m.photoUrl.startsWith(SB_URL + "/storage/")) s.photoUrl = m.photoUrl.slice(0, 400);
+  if (m.authToken) {
+    s.authToken = String(m.authToken).slice(0, 2000);
+    validateToken(s.authToken).then((uid) => {
+      if (!uid || !room.seats[idx]) return;
+      room.seats[idx].userId = uid;
+      if (room.phase === "lobby") broadcastLobby(room); else if (room.state) broadcast(room);
+    });
+  }
+}
+async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
+  const s = room.seats[seatIdx];
+  if (!s || !s.userId || !s.authToken) return;
+  const players = totals.map((score, i) => ({
+    name: room.seats[i] ? room.seats[i].name : "لاعب",
+    score,
+    avatar: room.seats[i] ? room.seats[i].avatar || null : null,
+  }));
+  const body = {
+    user_id: s.userId, players, my_score: totals[seatIdx],
+    winner_name: room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
+    result: seatIdx === winnerSeat ? "win" : "loss", mode: "online",
+  };
+  try {
+    await fetch(SB_URL + "/rest/v1/matches", {
+      method: "POST",
+      headers: { apikey: SB_ANON, Authorization: "Bearer " + s.authToken, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (e) { /* best effort: a lost history row never breaks a game */ }
+}
 function broadcastAll(room, obj) {
   room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
 }
@@ -81,7 +136,7 @@ function broadcastLobby(room) {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
       listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme, turnTime: room.turnTime,
       humans: room.seats.filter((x) => x.name && !x.bot).length,
-      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot, avatar: x.avatar || null })),
+      seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot, avatar: x.avatar || null, uid: x.userId || null, photoUrl: x.photoUrl || null })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
     });
   });
@@ -91,6 +146,7 @@ function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
 
 function startMatch(room) {
   room.state = engine.newMatch(room.seats.map((s) => s.name));
+  room.recorded = false;
   room.summary = null;
   room.lastEvent = null;
   engine.startRound(room.state);
@@ -110,6 +166,10 @@ function applyPlay(room, seat, cardId, picks) {
     room.summary = res.roundOver;
     room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
     room.turnDeadline = null;
+    if (res.roundOver.matchOver && !room.recorded) {
+      room.recorded = true;
+      for (let i = 0; i < room.seats.length; i++) recordMatchForSeat(room, i, res.roundOver.totals, res.roundOver.winner);
+    }
   }
   syncTurn(room);
   broadcast(room);
@@ -200,6 +260,7 @@ wss.on("connection", (ws) => {
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
       room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
+      attachAuth(room, 0, m);
       rooms.set(room.code, room);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: 0, token: room.seats[0].token, size });
@@ -214,6 +275,7 @@ wss.on("connection", (ws) => {
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
       room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
+      attachAuth(room, free, m);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
       broadcastLobby(room);
@@ -305,6 +367,11 @@ wss.on("connection", (ws) => {
     if (m.t === "play") {
       if (room.phase !== "playing" || !room.state) return;
       if (room.state.turn !== seat) return err("مش دورك.", "not-turn");
+      if (m.authToken && room.seats[seat]) {
+        // Keep the seat's token fresh so the end-of-match history write succeeds.
+        room.seats[seat].authToken = String(m.authToken).slice(0, 2000);
+        if (!room.seats[seat].userId) validateToken(room.seats[seat].authToken).then((uid) => { if (uid && room.seats[seat]) room.seats[seat].userId = uid; });
+      }
       const res = applyPlay(room, seat, m.cardId, Array.isArray(m.picks) ? m.picks : null);
       if (!res.ok) return err(res.error, res.code);
       return;
