@@ -71,6 +71,7 @@ function broadcast(room) {
 }
 const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep",
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
+const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts"];
 const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 
@@ -317,6 +318,18 @@ wss.on("connection", (ws) => {
       if (room.lastEmoteAt && room.lastEmoteAt[seat] && now - room.lastEmoteAt[seat] < 700) return;
       (room.lastEmoteAt = room.lastEmoteAt || {})[seat] = now;
       broadcastAll(room, { t: "emote", seat, id: m.id });
+      return;
+    }
+
+    if (m.t === "fx") {
+      // Crazy reactions: relay a targeted animated effect to the whole room.
+      if (!FX.includes(m.fx)) return;
+      const to = m.to;
+      if (!Number.isInteger(to) || to === seat || to < 0 || to >= room.size) return;
+      const now = Date.now();
+      if (room.lastFxAt && room.lastFxAt[seat] && now - room.lastFxAt[seat] < 1200) return;
+      (room.lastFxAt = room.lastFxAt || {})[seat] = now;
+      broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
       return;
     }
 
