@@ -235,11 +235,13 @@ function maybeRedeal(state) {
   return "continue";
 }
 
-function newMatch(playerNames) {
+const MATCH_TARGETS = [50, 100, 150, 200];
+function newMatch(playerNames, target) {
   return {
     deck: [], floor: [], seen: {},
     players: playerNames.map((name) => ({ name, hand: [], cap: [], basra: 0, basraPts: 0, total: 0 })),
     round: 0, turn: 0, lastCapturer: -1, lastPlayedId: -1, komiTrap: false, over: false,
+    target: MATCH_TARGETS.includes(target) ? target : 100,
   };
 }
 
@@ -380,7 +382,7 @@ function finishRound(state) {
   const holders = counts.filter((n) => n === maxC).length;
   const roundPts = state.players.map((p, i) => p.basraPts + (holders === 1 && counts[i] === maxC && maxC > 0 ? 30 : 0));
   state.players.forEach((p, i) => { p.total += roundPts[i]; });
-  const matchOver = state.players.some((p) => p.total >= 100);
+  const matchOver = state.players.some((p) => p.total >= (state.target || 100));
   let winner = -1;
   if (matchOver) {
     const minT = Math.min.apply(null, state.players.map((p) => p.total));

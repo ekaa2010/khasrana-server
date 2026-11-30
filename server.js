@@ -35,6 +35,7 @@ function publicState(room, viewerSeat) {
   const S = room.state;
   const base = {
     t: "state", phase: room.phase, code: room.code, size: room.size, theme: room.theme,
+    target: room.target || 100,
     turnTime: room.turnTime,
     turnEndsIn: room.phase === "playing" && room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : null,
     yourSeat: viewerSeat, host: room.hostSeat,
@@ -136,6 +137,7 @@ function broadcastLobby(room) {
     if (s.ws) send(s.ws, {
       t: "lobby", code: room.code, size: room.size, host: room.hostSeat,
       listed: room.listed, botDifficulty: room.botDifficulty, theme: room.theme, turnTime: room.turnTime,
+      target: room.target || 100,
       humans: room.seats.filter((x) => x.name && !x.bot).length,
       seats: room.seats.map((x) => ({ name: x.name, connected: x.connected, bot: !!x.bot, avatar: x.avatar || null, uid: x.userId || null, photoUrl: x.photoUrl || null })),
       canStart: room.seats.every((x) => x.name) && room.hostSeat !== -1,
@@ -146,7 +148,7 @@ function broadcastLobby(room) {
 function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
 
 function startMatch(room) {
-  room.state = engine.newMatch(room.seats.map((s) => s.name));
+  room.state = engine.newMatch(room.seats.map((s) => s.name), room.target);
   room.recorded = false;
   room.summary = null;
   room.lastEvent = null;
@@ -244,7 +246,7 @@ wss.on("connection", (ws) => {
         if (r.phase !== "lobby" || !r.listed) return;
         const joined = r.seats.filter((s) => s.name).length;
         if (joined >= r.size) return;
-        open.push({ code: r.code, host: r.seats[r.hostSeat] ? r.seats[r.hostSeat].name : "", size: r.size, joined });
+        open.push({ code: r.code, host: r.seats[r.hostSeat] ? r.seats[r.hostSeat].name : "", size: r.size, joined, target: r.target || 100 });
       });
       send(ws, { t: "rooms", rooms: open });
       return;
@@ -255,6 +257,7 @@ wss.on("connection", (ws) => {
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
         listed: m.listed !== false, botDifficulty: "medium", botTimer: null, theme: cleanTheme(m.theme),
+        target: [50, 100, 150, 200].includes(m.target) ? m.target : 100,
         turnTime: [10, 20, 30, 60].includes(m.turnTime) ? m.turnTime : 20,
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
         seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
