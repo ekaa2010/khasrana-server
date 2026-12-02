@@ -111,7 +111,13 @@ function chooseCard(state, pIdx, difficulty) {
   }
   const forced = engine.forcedCards(hand, floor);
   if (forced.length) {
-    forced.sort((a, b) => (isSweeper(a) ? 1 : 0) - (isSweeper(b) ? 1 : 0));
+    // Cheapest forced Basra first — mirrors the client AI, which sorts by
+    // captureBasraPts: a Komi/value forced take costs 10, while the
+    // lone-Jack mirror taken by a Jack costs 30, so the 10 goes first.
+    // The old sweeper-last tiebreak is kept for equal costs.
+    forced.sort((a, b) =>
+      (basraPtsFor(state, a, floor) - basraPtsFor(state, b, floor)) ||
+      ((isSweeper(a) ? 1 : 0) - (isSweeper(b) ? 1 : 0)));
     return forced[0].id;
   }
   const options = [];

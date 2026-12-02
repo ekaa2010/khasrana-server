@@ -1,0 +1,40 @@
+# خسرانة KHASRANA — game server
+
+Node.js + WebSocket server for **Khasrana**, the reversed Egyptian Basra
+card game (every capture is a penalty; a Basra costs the player who takes
+it). The server is the referee: it deals, validates every play with the
+same rules engine as the client, and never sends a player another
+player's cards.
+
+**Online play is LIVE** — this server is deployed (Render) and the web
+client at https://ekaa2010.github.io/khasrana/ connects to it for private
+rooms by six-character code, public room listing, computer-filled seats,
+seat recovery after a dropped connection, room chat/emotes/effects, and
+WebRTC voice signaling relay.
+
+## Run
+
+```bash
+npm start          # node server.js, PORT env (default 8080)
+npm test           # engine tests + the WebSocket suites (spawns a local server)
+```
+
+## Files
+
+- `engine.js` — the rules engine (deal, forced Basra, captures, scoring).
+  The rules as implemented are summarised in [Rules.md](Rules.md).
+- `bot.js` — computer players (easy / medium / hard / pro) for online rooms.
+- `server.js` — rooms, seats and the seat-recovery grace period, turn
+  timer with auto-play, Supabase match recording, WebSocket hardening
+  (origin policy, payload cap, per-socket room cap, failed-join throttle).
+
+## Rules notes
+
+- Only a **Basra is forced**, never an ordinary capture — with one
+  exception: a lone Jack on the floor taken by a Jack is a forced Basra
+  (the "mirror" case, 30 points). A Jack played any other way is never
+  forced; it sweeps the floor as an ordinary capture.
+- The 7♦ (the Komi) played as a player's last card onto an empty floor is
+  **burned**: the next player to play takes it as a forced Basra, and if
+  the burn ends the round the trap carries into the next round, whose
+  floor is the lone burned Komi.

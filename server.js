@@ -8,11 +8,19 @@ const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
-const THEME_ID = /^[tc]([1-9]|10)$/;
+// Theme ids as the client sends them: tables t1–t25, cards c1–c25. The
+// two halves are validated INDEPENDENTLY (audit T5): the old single regex
+// capped ids at 10 and nulled the WHOLE theme when either half failed, so
+// any room whose host picked a newer table or card set silently fell back
+// to no theme at all. Now a valid half is kept and only the invalid half
+// falls back to the default ("t1" / "c1").
+const TABLE_ID = /^t(?:[1-9]|1[0-9]|2[0-5])$/;
+const CARDS_ID = /^c(?:[1-9]|1[0-9]|2[0-5])$/;
 function cleanTheme(t) {
   if (!t || typeof t !== "object") return null;
-  if (!THEME_ID.test(String(t.table || "")) || !THEME_ID.test(String(t.cards || ""))) return null;
-  return { table: String(t.table), cards: String(t.cards) };
+  const table = TABLE_ID.test(String(t.table || "")) ? String(t.table) : "t1";
+  const cards = CARDS_ID.test(String(t.cards || "")) ? String(t.cards) : "c1";
+  return { table, cards };
 }
 
 const PORT = process.env.PORT || 8080;
@@ -31,7 +39,7 @@ function newCode() {
   let code;
   do {
     code = "";
-    for (let i = 0; i < 4; i++) code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
+    for (let i = 0; i < 6; i++) code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
   } while (rooms.has(code));
   return code;
 }
@@ -86,6 +94,8 @@ function broadcast(room) {
 }
 const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire", "heart", "sleep",
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
+// The WebRTC signaling kinds the client sends inside {t:"rtc"} payloads.
+const RTC_KINDS = ["hello", "voice-on", "voice-off", "offer", "answer", "ice", "candidate"];
 const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts"];
 const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
@@ -96,6 +106,21 @@ function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 const SB_URL = "https://ooyloaobatemfguiwyew.supabase.co";
 const SB_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
 const tokenCache = new Map();
+// Token-cache hygiene (audit T19): entries already expire after 5 minutes
+// (the freshness window validateToken honours), but expired entries used
+// to sit in the map forever. A periodic sweep now removes them, and the
+// cache is capped so a flood of distinct tokens cannot grow it without
+// bound — oldest entries are evicted first.
+const TOKEN_CACHE_CAP = 5000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [tok, hit] of tokenCache) if (!hit || hit.exp <= now) tokenCache.delete(tok);
+  while (tokenCache.size > TOKEN_CACHE_CAP) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest === undefined) break;
+    tokenCache.delete(oldest);
+  }
+}, 60 * 1000).unref?.();
 async function validateToken(token) {
   if (!token || typeof token !== "string" || token.length < 20) return null;
   const hit = tokenCache.get(token);
@@ -114,9 +139,15 @@ function attachAuth(room, idx, m) {
   if (typeof m.photoUrl === "string" && m.photoUrl.startsWith(SB_URL + "/storage/")) s.photoUrl = m.photoUrl.slice(0, 400);
   if (m.authToken) {
     s.authToken = String(m.authToken).slice(0, 2000);
+    // Seat/account binding race (audit T10): capture the seat's memberId
+    // now and apply the async validation result ONLY if the seat is still
+    // occupied by the same member when it returns — otherwise a slow
+    // check could stamp the previous occupant's account onto a new one.
+    const mid = s.memberId;
     validateToken(s.authToken).then((uid) => {
-      if (!uid || !room.seats[idx]) return;
-      room.seats[idx].userId = uid;
+      const cur = room.seats[idx];
+      if (!uid || !cur || cur.memberId !== mid) return;
+      cur.userId = uid;
       if (room.phase === "lobby") broadcastLobby(room); else if (room.state) broadcast(room);
     });
   }
@@ -132,17 +163,29 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
   }));
   const body = {
     user_id: s.userId, players, my_score: totals[seatIdx],
-    winner_name: room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
-    result: seatIdx === winnerSeat ? "win" : "loss", mode: "online",
+    // winnerSeat === -2 is the engine's tie: nobody won, so winner_name
+    // stays null and EVERY seat records a "tie" (audit T6) — a drawn
+    // match used to be written as a loss for both players.
+    winner_name: winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
+    result: winnerSeat === -2 ? "tie" : seatIdx === winnerSeat ? "win" : "loss", mode: "online",
   };
-  try {
-    await fetch(SB_URL + "/rest/v1/matches", {
-      method: "POST",
-      headers: { apikey: SB_ANON, Authorization: "Bearer " + s.authToken, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  } catch (e) { /* best effort: a lost history row never breaks a game */ }
-  } catch (e) { /* best effort: history recording must never break a game */ }
+  // Check the response and retry once (audit T7): a failed write used to
+  // vanish silently — no log, no retry, a win missing from history.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const r = await fetch(SB_URL + "/rest/v1/matches", {
+        method: "POST",
+        headers: { apikey: SB_ANON, Authorization: "Bearer " + s.authToken, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (r.ok) return;
+      console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + ")");
+    } catch (e) {
+      console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "):", e && e.message ? e.message : e);
+    }
+    if (attempt < 2) await new Promise((res) => setTimeout(res, 1000));
+  }
+  } catch (e) { console.error("match record failed for seat " + seatIdx + ":", e && e.message ? e.message : e); }
 }
 function broadcastAll(room, obj) {
   room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
@@ -193,6 +236,7 @@ function applyPlay(room, seat, cardId, picks) {
     return res;
   }
   room.lastEvent = res.event;
+  room.lastActivity = Date.now();
   if (res.roundOver) {
     room.summary = res.roundOver;
     room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
@@ -244,6 +288,19 @@ function markDisconnected(room, seatIdx) {
   s.graceTimer.unref?.();
 }
 
+// Host handover (audit T12): when the host's seat departs — an explicit
+// leave in ANY phase, or a grace expiry — host control moves to the first
+// connected human seat. A host who merely dropped their socket inside the
+// grace period is NOT departed: they keep the seat and may still rejoin.
+function fixHostAfterDeparture(room, departedIdx) {
+  const h = room.seats[room.hostSeat];
+  const hostGone = !h || !h.name || h.bot || room.hostSeat === departedIdx;
+  if (!hostGone) return;
+  let idx = room.seats.findIndex((s) => s.name && !s.bot && s.connected);
+  if (idx < 0) idx = room.seats.findIndex((s) => s.name && !s.bot);
+  if (idx >= 0) room.hostSeat = idx;
+}
+
 function expireGrace(room, seatIdx) {
   try {
     if (!rooms.has(room.code)) return;
@@ -251,17 +308,22 @@ function expireGrace(room, seatIdx) {
     if (!s || !s.name || s.bot || s.connected) return; // rejoined in time
     s.dcAt = null;
     if (room.phase === "lobby") {
-      room.seats[seatIdx] = { name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
+      room.seats[seatIdx] = { name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
       if (room.seats.every((x) => !x.name)) { rooms.delete(room.code); return; }
-      if (room.hostSeat === seatIdx) room.hostSeat = room.seats.findIndex((x) => x.name);
+      fixHostAfterDeparture(room, seatIdx);
       broadcastLobby(room);
     } else {
       s.bot = true;
       s.token = null; // the seat is a bot now: the old token no longer rejoins
       s.connected = true; // bot seats report connected, like start-filled bots
       s.ws = null;
+      fixHostAfterDeparture(room, seatIdx);
       broadcast(room);
-      syncTurn(room);
+      // Grace-expiry clock (audit T21): restart the turn machinery ONLY
+      // when the expired seat owned the current turn. Otherwise the
+      // current player's deadline stays exactly as it was — somebody
+      // else's grace expiring must not hand them a fresh full clock.
+      if (room.state && room.state.turn === seatIdx) syncTurn(room);
     }
   } catch (e) {
     console.error("grace expiry failed:", e);
@@ -370,14 +432,74 @@ function maybeBotTurn(room) {
 const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("Khasrana server OK — rooms: " + rooms.size);
+    // No live room count here (audit T8): the health route is public and
+    // used to advertise exactly how many rooms exist to probe.
+    res.end("Khasrana server OK");
   } else { res.writeHead(404); res.end(); }
 });
-const wss = new WebSocketServer({ server });
 
-wss.on("connection", (ws) => {
+// Origin policy (audit T8): the game is served from GitHub Pages and from
+// inside the Android app (file:// WebView); local test clients connect
+// from localhost. Browser connections from any other http(s) origin are
+// refused at the handshake. No Origin header at all (native tooling, the
+// Node test suites) is allowed.
+function verifyClient(info, cb) {
+  const origin = info.origin || (info.req && info.req.headers ? info.req.headers.origin : null);
+  if (!origin) return cb(true);
+  if (origin === "file://") return cb(true);
+  if (origin.startsWith("https://ekaa2010.github.io")) return cb(true);
+  try {
+    const u = new URL(origin);
+    if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1") return cb(true);
+  } catch { /* fall through to refusal */ }
+  return cb(false, 403, "Forbidden origin");
+}
+const wss = new WebSocketServer({ server, maxPayload: 65536, verifyClient });
+
+// ---- Room eviction (audit T19) ----
+// Rooms used to live forever while any client stayed connected. Every
+// room now tracks lastActivity (create/join/rejoin and any in-room
+// message), and a sweep removes rooms idle for over 30 minutes no matter
+// who is still connected. A room whose match is in progress but which
+// has been active within the window is, by that same test, never swept.
+const ROOM_IDLE_MS = 30 * 60 * 1000;
+function destroyRoom(room) {
+  if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
+  if (room.botTimer) { clearTimeout(room.botTimer); room.botTimer = null; }
+  room.seats.forEach((s) => { if (s) clearGrace(s); });
+  rooms.delete(room.code);
+}
+setInterval(() => {
+  const now = Date.now();
+  rooms.forEach((room) => {
+    if (now - (room.lastActivity || room.createdAt || 0) > ROOM_IDLE_MS) destroyRoom(room);
+  });
+}, 60 * 1000).unref?.();
+
+// Failed-join throttle (audit T8): room codes are six characters from a
+// 31-symbol alphabet, and blind code-guessing is choked off per source
+// IP — more than 10 bad-code joins inside a minute closes the socket.
+const joinFailures = new Map(); // ip -> [timestamps]
+function noteJoinFailure(ip) {
+  const now = Date.now();
+  const arr = (joinFailures.get(ip) || []).filter((t) => now - t < 60 * 1000);
+  arr.push(now);
+  joinFailures.set(ip, arr);
+  return arr.length > 10;
+}
+
+wss.on("connection", (ws, req) => {
   ws.isAlive = true;
+  // REQUIRED with maxPayload: when a frame exceeds the limit the ws
+  // library emits an 'error' event on the socket and terminates just
+  // that connection — but with no 'error' listener attached, Node turns
+  // it into an uncaught exception and the whole process dies (one big
+  // frame would take every room down). Swallow per-socket errors here;
+  // the close handler below still runs the normal seat bookkeeping.
+  ws.on("error", () => { });
   ws.on("pong", () => { ws.isAlive = true; });
+  const clientIp = (req && req.socket && req.socket.remoteAddress) || "unknown";
+  let roomsCreated = 0; // per-socket room-creation cap (audit T8)
   let myRoom = null;
 
   ws.on("message", (raw) => {
@@ -400,6 +522,8 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "create") {
+      if (roomsCreated >= 3) return err("وصلت لحد إنشاء الغرف من الاتصال ده — اقفل وافتح من جديد لو محتاج غرفة تانية.", "too-many-rooms");
+      roomsCreated++;
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
@@ -407,10 +531,10 @@ wss.on("connection", (ws) => {
         target: [50, 100, 150, 200].includes(m.target) ? m.target : 100,
         turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
-        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
-        state: null, summary: null, lastEvent: null, createdAt: Date.now(),
+        seats: Array.from({ length: size }, () => ({ name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
+        state: null, summary: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
       };
-      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
+      room.seats[0] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, 0, m);
       rooms.set(room.code, room);
       myRoom = room;
@@ -421,13 +545,17 @@ wss.on("connection", (ws) => {
 
     if (m.t === "join") {
       const room = rooms.get(String(m.code || "").toUpperCase().trim());
-      if (!room) return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
+      if (!room) {
+        if (noteJoinFailure(clientIp)) { try { ws.close(); } catch { } }
+        return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
+      }
       if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
-      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
+      room.seats[free] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, free, m);
       myRoom = room;
+      room.lastActivity = Date.now();
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
       broadcastLobby(room);
       return;
@@ -443,6 +571,7 @@ wss.on("connection", (ws) => {
       room.seats[idx].connected = true;
       clearGrace(room.seats[idx]); // back in time: the seat is the human's again
       myRoom = room;
+      room.lastActivity = Date.now();
       send(ws, { t: "joined", code: room.code, seat: idx, token: room.seats[idx].token, size: room.size });
       if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
       // If the match is waiting on a seat with no clock running (e.g. the
@@ -456,6 +585,7 @@ wss.on("connection", (ws) => {
     const room = myRoom;
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
+    room.lastActivity = Date.now(); // any in-room message counts as activity (audit T19)
 
     if (m.t === "chat") {
       const text = String(m.text || "").trim().slice(0, 200);
@@ -489,9 +619,21 @@ wss.on("connection", (ws) => {
     }
 
     if (m.t === "rtc") {
-      // WebRTC voice signaling: forward the opaque payload to one roommate.
+      // WebRTC voice signaling: forward the payload to one roommate. The
+      // payload shapes are the client's own and do NOT change — but the
+      // relay no longer forwards arbitrary data (audit T17): the payload
+      // must be a small object carrying one of the known signaling kinds
+      // the client actually sends (hello / voice-on / voice-off / offer /
+      // answer / ice; "candidate" is the kind the long-standing rtc test
+      // suite uses for the same ICE message).
       const to = m.to;
       if (!Number.isInteger(to) || to === seat || to < 0 || to >= room.size) return;
+      const data = m.data;
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
+      if (!RTC_KINDS.includes(data.kind)) return;
+      let dataLen = 0;
+      try { dataLen = JSON.stringify(data).length; } catch { return; }
+      if (dataLen >= 16384) return;
       const target = room.seats[to];
       if (!target || !target.ws || target.bot) return;
       send(target.ws, { t: "rtc", from: seat, data: m.data });
@@ -536,9 +678,19 @@ wss.on("connection", (ws) => {
       if (room.phase !== "playing" || !room.state) return;
       if (room.state.turn !== seat) return err("مش دورك.", "not-turn");
       if (m.authToken && room.seats[seat]) {
-        // Keep the seat's token fresh so the end-of-match history write succeeds.
-        room.seats[seat].authToken = String(m.authToken).slice(0, 2000);
-        if (!room.seats[seat].userId) validateToken(room.seats[seat].authToken).then((uid) => { if (uid && room.seats[seat]) room.seats[seat].userId = uid; });
+        // Keep the seat's token fresh so the end-of-match history write
+        // succeeds — but once the seat is bound to an account, NEVER
+        // overwrite its token (audit T10): a different token arriving on
+        // this seat must not rebind the seat's recorded identity.
+        const s = room.seats[seat];
+        if (!s.userId) {
+          s.authToken = String(m.authToken).slice(0, 2000);
+          const mid = s.memberId;
+          validateToken(s.authToken).then((uid) => {
+            const cur = room.seats[seat];
+            if (uid && cur && cur.memberId === mid) cur.userId = uid;
+          });
+        }
       }
       const res = applyPlay(room, seat, m.cardId, Array.isArray(m.picks) ? m.picks : null);
       if (!res.ok) return err(res.error, res.code);
@@ -600,14 +752,15 @@ wss.on("connection", (ws) => {
 function handleLeave(room, seat, ws) {
   if (room.phase === "lobby") {
     if (room.seats[seat]) clearGrace(room.seats[seat]);
-    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
+    room.seats[seat] = { name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
     if (room.seats.every((s) => !s.name)) { rooms.delete(room.code); return; }
-    if (room.hostSeat === seat) room.hostSeat = room.seats.findIndex((s) => s.name);
+    fixHostAfterDeparture(room, seat);
     broadcastLobby(room);
   } else {
     // Leaving mid-match keeps the seat reserved for the grace period,
     // exactly like a dropped socket: the token can still bring them back.
     markDisconnected(room, seat);
+    fixHostAfterDeparture(room, seat);
     broadcast(room);
     maybeBotTurn(room);
     scheduleCleanup(room);

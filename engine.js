@@ -220,16 +220,27 @@ function dealOpeningFloor(state) {
 }
 
 function dealHands(state) {
+  // A deal is all-or-nothing: exactly 4 cards to EVERY player, or no deal
+  // at all. The old partial deal is what froze matches after a carried
+  // burned Komi: that round plays from 51 cards (the Komi is alone on the
+  // floor), so the deck ran out mid-deal, one seat came up short, ran out
+  // of cards first, and the turn landed on an empty hand with no way to
+  // play. Now a carried round deals 48/44/… and when fewer than a full
+  // deal remains (exactly 3 cards), those cards simply stay undealt and
+  // maybeRedeal ends the round instead.
+  const need = 4 * state.players.length;
+  if (state.deck.length < need) return false;
   for (let r = 0; r < 4; r++)
     for (let i = 0; i < state.players.length; i++)
-      if (state.deck.length) state.players[i].hand.push(state.deck.pop());
+      state.players[i].hand.push(state.deck.pop());
+  return true;
 }
 
 // returns 'continue' | 'over'
 function maybeRedeal(state) {
   const allEmpty = state.players.every((p) => p.hand.length === 0);
   if (allEmpty) {
-    if (state.deck.length) { dealHands(state); return "continue"; }
+    if (dealHands(state)) return "continue";
     return "over";
   }
   return "continue";
@@ -283,6 +294,15 @@ function resolvePlay(state, p, cardId, picks) {
         return { ok: false, code: "forced", error: "مقفول عليك! دي بصرة إجباري — لازم تلعب الورقة المضيئة وتشيل البصرة." };
       capture = state.floor.slice();
     } else if (picks && picks.length) {
+      // Reject malformed manual picks BEFORE any state change: every pick
+      // must be an integer id, and no id may repeat — a duplicated id made
+      // the capture loop count one floor card twice (audit C2).
+      const seenPicks = new Set();
+      for (const id of picks) {
+        if (!Number.isInteger(id) || seenPicks.has(id))
+          return { ok: false, code: "bad-pick", error: "اختيار غير صحيح: كل ورقة من الأرض بتتختار مرة واحدة بس." };
+        seenPicks.add(id);
+      }
       const picked = [];
       for (const id of picks) {
         const fc = state.floor.find((c) => c.id === id);
@@ -357,7 +377,15 @@ function resolvePlay(state, p, cardId, picks) {
     const summary = finishRound(state);
     return { ok: true, event, roundOver: summary };
   }
-  state.turn = (p + 1) % state.players.length;
+  // Turn-advance safeguard: never hand the turn to a seat holding no
+  // cards while anyone still holds cards — skip forward to the next seat
+  // that can actually play. (With all-or-nothing deals every hand empties
+  // together, so this is belt-and-braces against any future deal change.)
+  let nt = (p + 1) % state.players.length;
+  while (state.players[nt].hand.length === 0 && state.players.some((pl) => pl.hand.length > 0)) {
+    nt = (nt + 1) % state.players.length;
+  }
+  state.turn = nt;
   return { ok: true, event };
 }
 
@@ -400,4 +428,5 @@ module.exports = {
   RANKS, makeDeck, shuffle, isJack, isKomi, isSweeper, forcedCards, isBasraAble,
   komiTrapActive, newMatch, startRound, resolvePlay, finishRound,
   suggestCapture, canBurnSweeper, partitionable, sweepValues,
+  dealHands, maybeRedeal,
 };
