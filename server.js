@@ -447,6 +447,12 @@ function verifyClient(info, cb) {
   const origin = info.origin || (info.req && info.req.headers ? info.req.headers.origin : null);
   if (!origin) return cb(true);
   if (origin === "file://") return cb(true);
+  // Android WebView serialises the opaque file:// origin as the literal
+  // string "null" on WebSocket handshakes — without this line the app
+  // itself is refused (found live 2026-12-03, room creation dead in the
+  // APK). Sandboxed web contexts send the same value; the payload/rate
+  // limits above are the load-bearing protections.
+  if (origin === "null") return cb(true);
   if (origin.startsWith("https://ekaa2010.github.io")) return cb(true);
   try {
     const u = new URL(origin);
