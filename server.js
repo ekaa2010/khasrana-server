@@ -16,6 +16,13 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
+// Seat-recovery grace: how long a disconnected human seat stays reserved
+// for a token rejoin before it converts to a permanent bot (in-match) or
+// is freed (lobby). Overridable for tests.
+const GRACE_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_GRACE_MS || "", 10);
+  return Number.isInteger(v) && v >= 0 ? v : 180 * 1000;
+})();
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 const rooms = new Map();
@@ -180,7 +187,7 @@ function applyPlay(room, seat, cardId, picks) {
     // time was left on it, or reschedule the bot if it is a bot's turn.
     if (room.phase === "playing" && room.state) {
       const cur = room.state.turn;
-      if (room.seats[cur] && room.seats[cur].bot) maybeBotTurn(room);
+      if (seatAuto(room, cur)) maybeBotTurn(room);
       else armTurnTimer(room, prevDeadline ? Math.max(300, prevDeadline - Date.now()) : undefined);
     }
     return res;
@@ -198,6 +205,67 @@ function applyPlay(room, seat, cardId, picks) {
   syncTurn(room);
   broadcast(room);
   return res;
+}
+
+// A seat the computer must play for right now: a real bot seat, or a
+// human seat whose owner is currently disconnected (seat recovery: the
+// match must keep moving for everyone else while the seat is reserved).
+function seatAuto(room, idx) {
+  const s = room.seats[idx];
+  return !!s && !!s.name && (s.bot || !s.connected);
+}
+
+// ---- Seat recovery: grace period for disconnected human seats ----
+// A human seat that loses its socket is RESERVED for GRACE_MS: it stays
+// in the match, the computer plays its turns (seatAuto above, at medium
+// strength — the same as the turn-timer auto-play), and a rejoin with
+// the seat's token restores the human to their exact seat/hand/score.
+// When the grace runs out the seat converts to a permanent bot (its
+// token dies with it, so a late rejoin fails cleanly) — or, in the
+// lobby, the seat is freed so the room can refill and re-host.
+function clearGrace(seat) {
+  if (!seat) return;
+  if (seat.graceTimer) { clearTimeout(seat.graceTimer); seat.graceTimer = null; }
+  seat.dcAt = null;
+}
+
+function markDisconnected(room, seatIdx) {
+  const s = room.seats[seatIdx];
+  if (!s) return;
+  s.connected = false;
+  s.ws = null;
+  if (!s.name || s.bot) return;
+  if (!s.dcAt) s.dcAt = Date.now();
+  if (s.graceTimer) clearTimeout(s.graceTimer);
+  s.graceTimer = setTimeout(() => {
+    if (room.seats[seatIdx]) room.seats[seatIdx].graceTimer = null;
+    expireGrace(room, seatIdx);
+  }, GRACE_MS);
+  s.graceTimer.unref?.();
+}
+
+function expireGrace(room, seatIdx) {
+  try {
+    if (!rooms.has(room.code)) return;
+    const s = room.seats[seatIdx];
+    if (!s || !s.name || s.bot || s.connected) return; // rejoined in time
+    s.dcAt = null;
+    if (room.phase === "lobby") {
+      room.seats[seatIdx] = { name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
+      if (room.seats.every((x) => !x.name)) { rooms.delete(room.code); return; }
+      if (room.hostSeat === seatIdx) room.hostSeat = room.seats.findIndex((x) => x.name);
+      broadcastLobby(room);
+    } else {
+      s.bot = true;
+      s.token = null; // the seat is a bot now: the old token no longer rejoins
+      s.connected = true; // bot seats report connected, like start-filled bots
+      s.ws = null;
+      broadcast(room);
+      syncTurn(room);
+    }
+  } catch (e) {
+    console.error("grace expiry failed:", e);
+  }
 }
 
 // After every broadcast: let a bot seat move, and (re)arm the human turn clock.
@@ -231,7 +299,7 @@ function armTurnTimer(room, delayMs) {
   if (room.phase !== "playing" || !room.state) return;
   if (!room.turnTime || room.turnTime <= 0) return; // «بدون» — no per-turn limit
   const seat = room.state.turn;
-  if (!room.seats[seat] || room.seats[seat].bot) return;
+  if (!room.seats[seat] || seatAuto(room, seat)) return; // bot/disconnected seats are bot-driven, not clocked
   const epoch = ++room.turnEpoch;
   const delay = delayMs != null ? delayMs : room.turnTime * 1000;
   room.turnDeadline = Date.now() + delay;
@@ -267,11 +335,12 @@ function onTurnTimeout(room, seat, epoch) {
   }
 }
 
-// If the current turn belongs to a computer seat, schedule its move.
+// If the current turn belongs to a computer-driven seat (a bot, or a
+// disconnected human inside their recovery grace), schedule its move.
 function maybeBotTurn(room) {
   if (room.phase !== "playing" || !room.state) return;
   const seat = room.state.turn;
-  if (!room.seats[seat] || !room.seats[seat].bot) return;
+  if (!seatAuto(room, seat)) return;
   if (room.botTimer) return;
   room.botTimer = setTimeout(() => {
     room.botTimer = null;
@@ -279,10 +348,14 @@ function maybeBotTurn(room) {
       if (room.phase !== "playing" || !room.state) return;
       if (!rooms.has(room.code)) return;
       // Act on whoever's turn it is NOW: a stale timer must never play a
-      // card for the wrong seat or out of turn.
+      // card for the wrong seat or out of turn — and never for a human
+      // who has reconnected in the meantime.
       const cur = room.state.turn;
-      if (!room.seats[cur] || !room.seats[cur].bot) return;
-      let cardId = bot.chooseCard(room.state, cur, room.botDifficulty);
+      if (!seatAuto(room, cur)) return;
+      // Real bots play at the room's difficulty; a disconnected human's
+      // seat plays at medium, exactly like the turn-timer auto-play.
+      const level = room.seats[cur].bot ? room.botDifficulty : "medium";
+      let cardId = bot.chooseCard(room.state, cur, level);
       if (cardId === null || cardId === undefined) cardId = fallbackCardId(room.state, cur);
       if (cardId === null || cardId === undefined) return;
       applyPlay(room, cur, cardId, null);
@@ -334,10 +407,10 @@ wss.on("connection", (ws) => {
         target: [50, 100, 150, 200].includes(m.target) ? m.target : 100,
         turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
-        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
+        seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
       };
-      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
+      room.seats[0] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, 0, m);
       rooms.set(room.code, room);
       myRoom = room;
@@ -352,7 +425,7 @@ wss.on("connection", (ws) => {
       if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
-      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar) };
+      room.seats[free] = { name: cleanName(m.name), token: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, free, m);
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
@@ -364,13 +437,18 @@ wss.on("connection", (ws) => {
       const room = rooms.get(String(m.code || "").toUpperCase().trim());
       if (!room) return err("الغرفة دي مش موجودة.", "no-room");
       const idx = room.seats.findIndex((s) => s.token && s.token === m.token);
-      if (idx < 0) return err("مش لاقي مقعدك في الغرفة دي.", "no-seat");
+      if (idx < 0) return err("مش لاقي مقعدك في الغرفة دي — ممكن تكون مهلة الرجوع خلصت والمقعد بقى كمبيوتر.", "no-seat");
       if (room.seats[idx].ws && room.seats[idx].ws !== ws) { try { room.seats[idx].ws.close(); } catch { } }
       room.seats[idx].ws = ws;
       room.seats[idx].connected = true;
+      clearGrace(room.seats[idx]); // back in time: the seat is the human's again
       myRoom = room;
       send(ws, { t: "joined", code: room.code, seat: idx, token: room.seats[idx].token, size: room.size });
       if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
+      // If the match is waiting on a seat with no clock running (e.g. the
+      // returner themselves, whose clock was never armed while away),
+      // restart the turn machinery — without touching a live deadline.
+      if (room.phase === "playing" && room.state && !room.turnDeadline) syncTurn(room);
       return;
     }
 
@@ -504,9 +582,13 @@ wss.on("connection", (ws) => {
       if (!myRoom) return;
       const seat = seatOf(myRoom, ws);
       if (seat >= 0) {
-        myRoom.seats[seat].connected = false;
-        myRoom.seats[seat].ws = null;
+        // Seat recovery: the seat is NOT lost — it is reserved for the
+        // grace period, auto-played meanwhile, and a token rejoin
+        // restores it. (A stale socket closing after a rejoin finds
+        // seatOf() === -1 above, so it can never clobber the new socket.)
+        markDisconnected(myRoom, seat);
         if (myRoom.phase === "lobby") broadcastLobby(myRoom); else broadcast(myRoom);
+        maybeBotTurn(myRoom); // if it is the away seat's turn, keep the match moving
         scheduleCleanup(myRoom);
       }
     } catch (e) {
@@ -517,14 +599,17 @@ wss.on("connection", (ws) => {
 
 function handleLeave(room, seat, ws) {
   if (room.phase === "lobby") {
-    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false };
+    if (room.seats[seat]) clearGrace(room.seats[seat]);
+    room.seats[seat] = { name: null, token: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null };
     if (room.seats.every((s) => !s.name)) { rooms.delete(room.code); return; }
     if (room.hostSeat === seat) room.hostSeat = room.seats.findIndex((s) => s.name);
     broadcastLobby(room);
   } else {
-    room.seats[seat].connected = false;
-    room.seats[seat].ws = null;
+    // Leaving mid-match keeps the seat reserved for the grace period,
+    // exactly like a dropped socket: the token can still bring them back.
+    markDisconnected(room, seat);
     broadcast(room);
+    maybeBotTurn(room);
     scheduleCleanup(room);
   }
 }
