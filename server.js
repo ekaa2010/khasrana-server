@@ -30,6 +30,13 @@ function newCode() {
 }
 const newToken = () => crypto.randomBytes(18).toString("hex");
 const cleanName = (n) => String(n || "").trim().slice(0, 20) || "لاعب";
+// Per-turn clock: 0 (or «بدون») = no limit; 1..120s accepted (the client
+// offers 10/20/30/60); anything else falls back to the 20s default.
+function cleanTurnTime(v) {
+  if (v === 0 || v === "بدون") return 0;
+  if (Number.isInteger(v) && v >= 1 && v <= 120) return v;
+  return 20;
+}
 
 function publicState(room, viewerSeat) {
   const S = room.state;
@@ -108,8 +115,9 @@ function attachAuth(room, idx, m) {
   }
 }
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
-  const s = room.seats[seatIdx];
-  if (!s || !s.userId || !s.authToken) return;
+  try {
+    const s = room.seats[seatIdx];
+    if (!s || !s.userId || !s.authToken) return;
   const players = totals.map((score, i) => ({
     name: room.seats[i] ? room.seats[i].name : "لاعب",
     score,
@@ -127,6 +135,7 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
       body: JSON.stringify(body),
     });
   } catch (e) { /* best effort: a lost history row never breaks a game */ }
+  } catch (e) { /* best effort: history recording must never break a game */ }
 }
 function broadcastAll(room, obj) {
   room.seats.forEach((s) => { if (s.ws) send(s.ws, obj); });
@@ -160,10 +169,22 @@ function startMatch(room) {
 
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
 function applyPlay(room, seat, cardId, picks) {
+  const prevDeadline = room.turnDeadline;
   if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
+  room.turnDeadline = null;
   room.turnEpoch++;
   const res = engine.resolvePlay(room.state, seat, cardId, picks);
-  if (!res.ok) return res;
+  if (!res.ok) {
+    // A rejected play must never kill the turn clock (playtest freeze,
+    // 2026-12-02): hand the current turn its clock back with whatever
+    // time was left on it, or reschedule the bot if it is a bot's turn.
+    if (room.phase === "playing" && room.state) {
+      const cur = room.state.turn;
+      if (room.seats[cur] && room.seats[cur].bot) maybeBotTurn(room);
+      else armTurnTimer(room, prevDeadline ? Math.max(300, prevDeadline - Date.now()) : undefined);
+    }
+    return res;
+  }
   room.lastEvent = res.event;
   if (res.roundOver) {
     room.summary = res.roundOver;
@@ -185,24 +206,65 @@ function syncTurn(room) {
   armTurnTimer(room);
 }
 
+// A card the engine is guaranteed to accept for this seat (picks = null):
+// the forced card if one exists, else any plain card (it captures or
+// trails), else a sweeper (it sweeps a non-empty floor, and on an empty
+// floor the Komi always burns legally when the whole hand is sweepers —
+// as does a Jack when no Komi is held).
+function fallbackCardId(state, seat) {
+  const hand = state.players[seat] ? state.players[seat].hand : [];
+  if (!hand.length) return null;
+  if (engine.komiTrapActive(state)) return hand[0].id;
+  const forced = engine.forcedCards(hand, state.floor);
+  if (forced.length) return forced[0].id;
+  const plain = hand.find((c) => !engine.isSweeper(c));
+  if (plain) return plain.id;
+  const komi = hand.find((c) => engine.isKomi(c));
+  if (komi) return komi.id;
+  return hand[0].id;
+}
+
 // The per-turn clock: if a human does not play in time, the computer plays for them.
-function armTurnTimer(room) {
+function armTurnTimer(room, delayMs) {
   if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
   room.turnDeadline = null;
   if (room.phase !== "playing" || !room.state) return;
+  if (!room.turnTime || room.turnTime <= 0) return; // «بدون» — no per-turn limit
   const seat = room.state.turn;
   if (!room.seats[seat] || room.seats[seat].bot) return;
   const epoch = ++room.turnEpoch;
-  room.turnDeadline = Date.now() + room.turnTime * 1000;
+  const delay = delayMs != null ? delayMs : room.turnTime * 1000;
+  room.turnDeadline = Date.now() + delay;
   room.turnTimer = setTimeout(() => {
     room.turnTimer = null;
+    onTurnTimeout(room, seat, epoch);
+  }, delay);
+  room.turnTimer.unref?.();
+}
+
+// The clock ran out on a human seat: play for them at medium strength.
+// bot.chooseCard checks the engine's forced-Basra lock first (and the
+// fallback below does the same), so a forced card is always the one
+// played. Nothing here may throw or give up: a failed auto-play falls
+// back to a guaranteed-legal card, then to a short retry — an idle or
+// disconnected player can never freeze the match again.
+function onTurnTimeout(room, seat, epoch) {
+  try {
     if (room.turnEpoch !== epoch || room.phase !== "playing" || !room.state) return;
     if (!rooms.has(room.code) || room.state.turn !== seat) return;
-    const cardId = bot.chooseCard(room.state, seat, room.botDifficulty);
-    if (cardId === null) return;
-    applyPlay(room, seat, cardId, null);
-  }, room.turnTime * 1000);
-  room.turnTimer.unref?.();
+    let cardId = bot.chooseCard(room.state, seat, "medium");
+    if (cardId === null || cardId === undefined) cardId = fallbackCardId(room.state, seat);
+    if (cardId === null || cardId === undefined) { armTurnTimer(room, 1000); return; }
+    const res = applyPlay(room, seat, cardId, null);
+    if (!res.ok) {
+      const fb = fallbackCardId(room.state, seat);
+      if (fb !== null && fb !== undefined && fb !== cardId) applyPlay(room, seat, fb, null);
+      else if (room.phase === "playing" && room.state && room.state.turn === seat) armTurnTimer(room, 1000);
+    }
+  } catch (e) {
+    console.error("turn auto-play failed:", e);
+    try { if (room.phase === "playing" && rooms.has(room.code)) armTurnTimer(room, 1000); } catch { }
+  }
 }
 
 // If the current turn belongs to a computer seat, schedule its move.
@@ -213,11 +275,21 @@ function maybeBotTurn(room) {
   if (room.botTimer) return;
   room.botTimer = setTimeout(() => {
     room.botTimer = null;
-    if (room.phase !== "playing" || !room.state) return;
-    if (!rooms.has(room.code)) return;
-    const cardId = bot.chooseCard(room.state, seat, room.botDifficulty);
-    if (cardId === null) return;
-    applyPlay(room, seat, cardId, null);
+    try {
+      if (room.phase !== "playing" || !room.state) return;
+      if (!rooms.has(room.code)) return;
+      // Act on whoever's turn it is NOW: a stale timer must never play a
+      // card for the wrong seat or out of turn.
+      const cur = room.state.turn;
+      if (!room.seats[cur] || !room.seats[cur].bot) return;
+      let cardId = bot.chooseCard(room.state, cur, room.botDifficulty);
+      if (cardId === null || cardId === undefined) cardId = fallbackCardId(room.state, cur);
+      if (cardId === null || cardId === undefined) return;
+      applyPlay(room, cur, cardId, null);
+    } catch (e) {
+      console.error("bot move failed:", e);
+      try { if (room.phase === "playing" && rooms.has(room.code)) maybeBotTurn(room); } catch { }
+    }
   }, 900 + Math.floor(Math.random() * 600));
   room.botTimer.unref?.();
 }
@@ -238,7 +310,9 @@ wss.on("connection", (ws) => {
   ws.on("message", (raw) => {
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
+    if (!m || typeof m !== "object" || Array.isArray(m)) return;
     const err = (error, code) => send(ws, { t: "error", error, code: code || "err" });
+    try {
 
     if (m.t === "list") {
       const open = [];
@@ -258,7 +332,7 @@ wss.on("connection", (ws) => {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
         listed: m.listed !== false, botDifficulty: "medium", botTimer: null, theme: cleanTheme(m.theme),
         target: [50, 100, 150, 200].includes(m.target) ? m.target : 100,
-        turnTime: [10, 20, 30, 60].includes(m.turnTime) ? m.turnTime : 20,
+        turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
         seats: Array.from({ length: size }, () => ({ name: null, token: null, ws: null, connected: false, bot: false })),
         state: null, summary: null, lastEvent: null, createdAt: Date.now(),
@@ -415,16 +489,28 @@ wss.on("connection", (ws) => {
       myRoom = null;
       return;
     }
+    } catch (e) {
+      // A malformed or unexpected message must never crash the socket,
+      // the room, or the process (playtest freeze, 2026-12-02: a literal
+      // "null" frame killed the whole server — every client in every
+      // room saw "connection lost").
+      console.error("message handler error:", e);
+      try { send(ws, { t: "error", error: "رسالة غير صالحة.", code: "bad-message" }); } catch { }
+    }
   });
 
   ws.on("close", () => {
-    if (!myRoom) return;
-    const seat = seatOf(myRoom, ws);
-    if (seat >= 0) {
-      myRoom.seats[seat].connected = false;
-      myRoom.seats[seat].ws = null;
-      if (myRoom.phase === "lobby") broadcastLobby(myRoom); else broadcast(myRoom);
-      scheduleCleanup(myRoom);
+    try {
+      if (!myRoom) return;
+      const seat = seatOf(myRoom, ws);
+      if (seat >= 0) {
+        myRoom.seats[seat].connected = false;
+        myRoom.seats[seat].ws = null;
+        if (myRoom.phase === "lobby") broadcastLobby(myRoom); else broadcast(myRoom);
+        scheduleCleanup(myRoom);
+      }
+    } catch (e) {
+      console.error("close handler error:", e);
     }
   });
 });
