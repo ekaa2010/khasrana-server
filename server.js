@@ -169,10 +169,39 @@ function attachAuth(room, idx, m) {
 // table is created by the owner in the Supabase dashboard; until it exists
 // this function degrades gracefully (a failed read/write is logged and the
 // match row is never lost because of it).
+//
+// Server v18: the primary path is the atomic apply_ranked_result RPC
+// (migrations/trusted-records-atomic.sql, STEP 3) — a single
+// INSERT ... ON CONFLICT that increments in one statement. The v16
+// read-modify-write lost increments when two matches for the same player
+// ended in parallel (retest R02 / TR-03). If the RPC is not there yet
+// (migration not run), we fall back to the old read-modify-write and warn
+// once per process.
+let rankedRpcWarned = false;
 async function updateRankedStats(userId, result) {
   if (!TRUSTED_RECORDS) return;
+  const headers = { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY };
   try {
-    const headers = { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY };
+    const r = await fetch(SB_URL + "/rest/v1/rpc/apply_ranked_result", {
+      method: "POST",
+      headers: Object.assign({}, headers, { "Content-Type": "application/json" }),
+      body: JSON.stringify({ p_user_id: userId, p_result: result }),
+    });
+    if (r.ok) return;
+    if (!rankedRpcWarned) {
+      rankedRpcWarned = true;
+      console.warn("apply_ranked_result RPC unavailable (HTTP " + r.status + ") — falling back to read-modify-write; run migrations/trusted-records-atomic.sql (STEP 3) in the Supabase SQL Editor");
+    }
+  } catch (e) {
+    if (!rankedRpcWarned) {
+      rankedRpcWarned = true;
+      console.warn("apply_ranked_result RPC unreachable (" + (e && e.message ? e.message : e) + ") — falling back to read-modify-write; run migrations/trusted-records-atomic.sql (STEP 3) in the Supabase SQL Editor");
+    }
+  }
+  return updateRankedStatsLegacy(userId, result, headers);
+}
+async function updateRankedStatsLegacy(userId, result, headers) {
+  try {
     const url = SB_URL + "/rest/v1/ranked_stats?user_id=eq." + encodeURIComponent(userId)
       + "&select=user_id,played,wins,losses,ties";
     let cur = { played: 0, wins: 0, losses: 0, ties: 0 };
