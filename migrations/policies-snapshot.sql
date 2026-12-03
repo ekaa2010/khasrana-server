@@ -1,0 +1,70 @@
+-- Khasrana — Supabase policy snapshot (SD-05, 2026-12-03).
+--
+-- This file DOCUMENTS the Row Level Security policies and storage rules
+-- that are live on the production project (ooyloaobatemfguiwyew), so they
+-- can be reviewed as code. It is a snapshot for review/rebuild purposes,
+-- not a migration to re-run blindly on the live project (the policies
+-- already exist there). ranked_stats DDL itself lives in
+-- trusted-records.sql; the atomic increment function in
+-- trusted-records-atomic.sql.
+--
+-- Principles:
+--   * Every table has RLS enabled.
+--   * The anon key alone can do almost nothing (the game always signs in,
+--     anonymously if needed, so real traffic is "authenticated").
+--   * Competitive data (ranked_stats) is world-readable (it backs a
+--     public leaderboard) and writable ONLY by the game server using the
+--     service-role key, which bypasses RLS by design and never ships to
+--     clients.
+--   * Players can only ever touch their own rows.
+
+-- ---------------------------------------------------------------- profiles
+-- Public game identity: display name, username, friend code, photo,
+-- settings (game preferences + local progress). Readable by signed-in
+-- users (leaderboard, friends, profiles). Writable only by the owner.
+--   SELECT  to authenticated            using (true)
+--   INSERT  to authenticated            with check (auth.uid() = id)
+--   UPDATE  to authenticated            using (auth.uid() = id)
+--                                       with check (auth.uid() = id)
+--   DELETE  — no policy: nobody can delete profiles through the API.
+-- (Verified by probe 2026-12-03: anon SELECT returns 0 rows; PATCH of
+-- another user's profile changes 0 rows.)
+
+-- ------------------------------------------------------------- friendships
+-- Friend requests/relations between two users.
+--   SELECT  to authenticated  using (auth.uid() = requester
+--                                    or auth.uid() = addressee)
+--   INSERT  to authenticated  with check (auth.uid() = requester)
+--   UPDATE  to authenticated  using (auth.uid() = addressee)  -- accept/decline
+--   DELETE  to authenticated  using (auth.uid() = requester
+--                                    or auth.uid() = addressee)
+
+-- ---------------------------------------------------------------- matches
+-- Match history. Players may read only their own rows and may insert
+-- only their own LOCAL (vs computer) results; online results are written
+-- exclusively by the game server (service key) since 2026-12-03.
+--   "matches read own"                          SELECT to authenticated
+--                                               using (user_id = auth.uid())
+--   "players insert own computer matches only"  INSERT to authenticated
+--     with check (auth.uid() = user_id and mode = 'computer')
+--   UPDATE / DELETE — no policies: match rows are immutable via the API.
+-- (Verified by probe: forged online insert -> 403; legit computer
+-- insert -> 201.)
+
+-- ------------------------------------------------------------ ranked_stats
+-- Trusted competitive statistics (see trusted-records.sql).
+--   SELECT  to anon, authenticated ("ranked stats are public")
+--           using (true)
+--   INSERT / UPDATE / DELETE — no policies: service key only.
+-- (Verified by probe: client insert -> 403; client PATCH changes 0 rows.)
+
+-- ---------------------------------------------------------------- storage
+-- Bucket "avatars" (public): profile pictures.
+--   * Public read of every object (profile photos are public in-game).
+--   * Signed-in users may upload/replace/delete only inside their own
+--     folder: avatars/<their-user-id>/...
+--   * Bucket restrictions (set 2026-12-03 after a security retest found
+--     an HTML upload was accepted):
+--       allowed_mime_types = image/png, image/jpeg, image/webp, image/gif
+--       file_size_limit    = 5242880 (5 MB)
+-- (Verified by probe: HTML upload -> 400; PNG upload -> 200.)
