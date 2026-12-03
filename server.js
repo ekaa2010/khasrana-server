@@ -401,18 +401,28 @@ setInterval(async () => {
   }
 }, RECORDS_FLUSH_MS).unref?.();
 
-// Boot probe: a GET on the function URL returns 404 only when the
-// function does not exist (PostgREST answers 400 for the missing
-// arguments when it does), so any other status means "present". An
-// unreachable provider at boot proves nothing either way — the first
-// real record call settles the state.
+// Boot probe: POST a sentinel record whose p_result is invalid. The
+// function validates the result BEFORE any write, so the sentinel fails
+// inside the function (HTTP 400, 'invalid result') and nothing is ever
+// written — while a missing function answers 404 (PGRST202) instead.
+// A GET cannot do this job: PostgREST cannot match a parameterless GET
+// to an argument-requiring function and answers 404 PGRST202 whether or
+// not the function exists (the live v20 probe bug: DEGRADED forever on
+// a healthy database). An unreachable provider at boot proves nothing
+// either way — the first real record call settles the state.
 async function probeRecordMatch() {
   try {
     const r = await fetch(SB_URL + "/rest/v1/rpc/record_match", {
-      method: "GET",
-      headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY },
+      method: "POST",
+      headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        p_match_key: "__probe__", p_user_id: "00000000-0000-0000-0000-000000000000", p_result: "__probe__",
+        p_players: [], p_my_score: 0, p_winner_name: null, p_mode: "probe",
+      }),
     });
-    if (r.status === 404) {
+    let code = null;
+    try { const j = JSON.parse(await r.text()); code = j && j.code; } catch { /* non-JSON body */ }
+    if (r.status === 404 || code === "PGRST202") {
       recordsDegraded = true;
       recordsMigrationError("record_match function is missing at boot (HTTP 404) — match records will NOT be written until it exists");
     }

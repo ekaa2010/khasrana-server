@@ -14,6 +14,10 @@
 //
 // IMPORTANT: no real key is used anywhere here — the "service key" is
 // the fake value "service-test-key", and the stub runs on localhost only.
+//
+// The server's boot probe POSTs one record_match call with the sentinel
+// match key "__probe__" at startup; the stub rejects it in validation
+// (like the real function), and the call counts below exclude it.
 const http = require("http");
 const { spawn } = require("child_process");
 const path = require("path");
@@ -46,10 +50,15 @@ const stub = http.createServer((req, res) => {
     const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
     if (url.pathname === "/rest/v1/rpc/record_match") {
       if (rpcBroken) return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
-      if (req.method === "GET") return json(400, { message: "missing arguments" }); // function exists
+      // Production PostgREST 404s a parameterless GET on an
+      // argument-requiring function whether or not it exists.
+      if (req.method === "GET") return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
       const uid = body && body.p_user_id;
       const result = body && body.p_result;
       if (!uid) return json(400, { message: "p_user_id required" });
+      // The real function validates the result BEFORE any write — this
+      // is what makes the server's boot-probe sentinel write-free here.
+      if (!["win", "loss", "tie"].includes(result)) return json(400, { code: "P0001", message: "invalid result " + result });
       const lk = (body.p_match_key || "") + "|" + uid;
       if (ledger.has(lk)) return json(200, "duplicate");
       ledger.add(lk);
@@ -115,7 +124,7 @@ function fakeRoom() {
   // --- 1. Trusted win: ONE atomic record_match call, service key, nothing else ---
   let mark = requests.length;
   await recordMatchForSeat(room, 0, [10, 50], 0);
-  let rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST");
+  let rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   let m = requestsSince(mark, "/rest/v1/matches");
   let rs = requestsSince(mark, "/rest/v1/ranked_stats");
   let oldRpc = requestsSince(mark, "/rest/v1/rpc/apply_ranked_result");
@@ -138,7 +147,7 @@ function fakeRoom() {
   // --- 2. Second win increments (atomically, one more call) ---
   mark = requests.length;
   await recordMatchForSeat(room, 0, [20, 60], 0);
-  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST");
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   const a2 = statsStore.get("user-a");
   check("second win: exactly one more record_match call", rec.length === 1, "got " + rec.length);
   check("second win: totals increment to played 2 / wins 2", a2 && a2.played === 2 && a2.wins === 2, JSON.stringify(a2));
@@ -146,7 +155,7 @@ function fakeRoom() {
   // --- 3. Trusted loss ---
   mark = requests.length;
   await recordMatchForSeat(room, 1, [10, 50], 0);
-  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST");
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   check("trusted loss: payload carries user-b + loss + score 50", rec[0] && rec[0].body.p_user_id === "user-b" && rec[0].body.p_result === "loss" && rec[0].body.p_my_score === 50);
   const b1 = statsStore.get("user-b");
   check("trusted loss: totals played 1 / losses 1", b1 && b1.played === 1 && b1.wins === 0 && b1.losses === 1 && b1.ties === 0, JSON.stringify(b1));
@@ -155,7 +164,7 @@ function fakeRoom() {
   mark = requests.length;
   await recordMatchForSeat(room, 0, [30, 30], -2);
   await recordMatchForSeat(room, 1, [30, 30], -2);
-  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST");
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   check("tie: two record_match calls with p_result tie and null winner", rec.length === 2 && rec.every((r) => r.body.p_result === "tie") && rec.every((r) => r.body.p_winner_name === null), "got " + rec.length);
   const aRow = statsStore.get("user-a"), bRow = statsStore.get("user-b");
   check("tie: user-a totals played 3 / wins 2 / ties 1", aRow && aRow.played === 3 && aRow.wins === 2 && aRow.ties === 1, JSON.stringify(aRow));
@@ -166,7 +175,7 @@ function fakeRoom() {
   const rowsBefore = matchRows.length;
   mark = requests.length;
   await recordMatchForSeat(room, 0, [15, 40], 0); // must not throw
-  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST");
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   m = requestsSince(mark, "/rest/v1/matches");
   rs = requestsSince(mark, "/rest/v1/ranked_stats");
   oldRpc = requestsSince(mark, "/rest/v1/rpc/apply_ranked_result");

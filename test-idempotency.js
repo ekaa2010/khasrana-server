@@ -18,7 +18,10 @@
 // later success clears the flag; (e) the [50,50,100] tie matrix through
 // the single-call path; (f) the KH-11 lifecycle sweep reaps stale
 // rooms/tokens/join-throttle entries and keeps fresh ones;
-// (g) matchKey exposure in the public state.
+// (g) matchKey exposure in the public state; (probe) the boot probe is a
+// POST sentinel that fails inside the function's result validation —
+// the mock 404s GETs on the rpc path exactly like production PostgREST,
+// so a GET-based probe would report DEGRADED against a healthy provider.
 //
 // IMPORTANT: no real key is used anywhere here — the "service key" is
 // the fake value "service-test-key", and the mock runs on localhost only.
@@ -81,9 +84,15 @@ const mock = http.createServer((req, res) => {
 
     if (url.pathname === "/rest/v1/rpc/record_match") {
       if (record404) return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
-      if (req.method === "GET") return json(400, { message: "missing arguments" }); // function exists
+      // Production PostgREST: a parameterless GET cannot be matched to an
+      // argument-requiring function, so it answers 404 PGRST202 whether or
+      // not the function exists — a GET can never prove presence.
+      if (req.method === "GET") return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
       if (recordErrorAlways) return json(recordErrorAlways, { code: "XX000", message: "mock record error" });
       if (recordErrorOnce) { const s = recordErrorOnce; recordErrorOnce = 0; return json(s, { code: "XX000", message: "mock record error" }); }
+      // The real function validates the result BEFORE any write; the boot
+      // probe's sentinel relies on exactly this to prove presence safely.
+      if (!body || !["win", "loss", "tie"].includes(body.p_result)) return json(400, { code: "P0001", message: "invalid result " + (body && body.p_result) });
       const outcome = applyRecord(body);
       if (dropNextRecord) { dropNextRecord = false; req.socket.destroy(); return; } // committed, response lost
       return json(200, outcome);
@@ -134,8 +143,24 @@ function getHealth(port) {
   const { recordMatchForSeat, publicState } = srv;
 
   check("exports: SERVER_VERSION is 20", srv.SERVER_VERSION === 20, "got " + srv.SERVER_VERSION);
-  await sleep(80); // let the boot probe settle (mock answers 400 = present)
+  // Boot probe (production regression): PostgREST 404s a parameterless
+  // GET on record_match even when the function exists, so the probe must
+  // be a POST sentinel that fails inside the function's own validation.
+  // The mock above behaves exactly like production (GET → 404 PGRST202,
+  // sentinel POST → 400 'invalid result', no write).
+  await until(() => reqs.some((r) => r.body && r.body.p_match_key === "__probe__"), 3000);
+  await sleep(50); // let the probe's response land and settle the flag
   check("boot probe: records not degraded against a healthy provider", srv.recordsDegraded() === false);
+  const probeReqs = reqs.filter((r) => r.path.includes("/rest/v1/rpc/record_match") && r.body && r.body.p_match_key === "__probe__");
+  check("boot probe: exactly one probe call, a POST with the sentinel body",
+    probeReqs.length === 1 && probeReqs[0].method === "POST" && probeReqs[0].body.p_result === "__probe__" &&
+    probeReqs[0].body.p_user_id === "00000000-0000-0000-0000-000000000000" && probeReqs[0].body.p_mode === "probe",
+    JSON.stringify(probeReqs.map((r) => r.method + " " + (r.body && r.body.p_result))));
+  check("boot probe: no GET was issued against the rpc path",
+    reqs.filter((r) => r.path.includes("/rest/v1/rpc/record_match") && r.method === "GET").length === 0);
+  check("boot probe: wrote nothing (no rows, no stats, no ledger entries)",
+    matchRows.length === 0 && stats.size === 0 && ledger.size === 0,
+    "rows=" + matchRows.length + " stats=" + stats.size + " ledger=" + ledger.size);
 
   // --- (a) 503 on the first attempt, then 200 → 1 row + played=1 ---
   {
@@ -229,7 +254,7 @@ function getHealth(port) {
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
     check("(d2) health reports DEGRADED while STEP 5 is missing", !!body && body.includes("Khasrana server OK v20") && body.includes("records:DEGRADED (STEP 5 migration missing)"), JSON.stringify(body));
-    check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5"), brokenErr.slice(0, 200));
+    check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5") && brokenErr.includes("missing at boot"), brokenErr.slice(0, 200));
     broken.kill();
     // Healthy provider: health must say records:ok.
     record404 = false;
