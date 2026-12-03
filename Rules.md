@@ -74,5 +74,10 @@ is whoever holds the lowest total when the match ends.
   unique holder; on a tie for most cards, nobody gets the 30.
 - Match target is selectable: 50 / 100 / 150 / 200 (default 100). The
   first player to reach the target loses; the **lowest total wins**. An
-  exact tie for the lowest total is a **draw** — online it is recorded as
-  a "tie" for every seat.
+  exact tie for the lowest total is a **draw among the tied seats only**:
+  online, each seat sitting **on** the minimum total records a "tie",
+  and every seat **above** the minimum records a "loss" — the same
+  result the prizes screen shows. So with totals [50, 50, 100] the two
+  50s tie and the 100 loses; with [40, 40] both seats tie; with a single
+  lowest total that seat simply wins and the rest lose. This holds for
+  2, 3 and 4 players alike.

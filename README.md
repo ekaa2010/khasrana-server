@@ -25,8 +25,11 @@ npm test           # engine tests + the WebSocket suites (spawns a local server)
   The rules as implemented are summarised in [Rules.md](Rules.md).
 - `bot.js` — computer players (easy / medium / hard / pro) for online rooms.
 - `server.js` — rooms, seats and the seat-recovery grace period, turn
-  timer with auto-play, Supabase match recording, WebSocket hardening
-  (origin policy, payload cap, per-socket room cap, failed-join throttle).
+  timer with auto-play, Supabase match recording (one atomic
+  `record_match` call per seat — STEP 5 — with idempotent retries and a
+  pending-retry queue), a unified lifecycle sweep for rooms/caches, and
+  WebSocket hardening (origin policy, payload cap, per-socket and global
+  room caps, per-connection message-rate ceiling, failed-join throttle).
 
 ## Rules notes
 

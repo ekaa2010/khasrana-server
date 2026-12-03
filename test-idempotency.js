@@ -1,20 +1,30 @@
 "use strict";
-// Server v19 — idempotent trusted records (retest v88 R02/R03/R04/R05/R07).
-// STEP 4 (migrations/trusted-records-idempotent.sql) gives every finished
-// match ONE stable match key. The ranked increment runs through the 3-arg
-// apply_ranked_result RPC whose ranked_applied ledger makes a retry after
-// a lost response a no-op, and the matches insert carries match_key under
-// a unique (match_key, user_id) index with resolution=ignore-duplicates,
-// so a retried insert cannot duplicate the row either.
+// Server v20 — atomic trusted records (retest v89 V89-01/03/04/05).
+// STEP 5 (migrations/record-match-atomic.sql) replaces the v19 two-step
+// write (matches insert + apply_ranked_result RPC) with ONE function —
+// record_match — that commits the idempotency ledger entry, the match
+// row and the ranked increment in a single transaction, keyed by the
+// match key. This suite stubs PostgREST with a local HTTP mock that
+// faithfully implements those semantics — including a mode that APPLIES
+// the write and then destroys the socket, so the client sees a network
+// error for a write that actually committed.
 //
-// This suite stubs PostgREST with a local HTTP mock that faithfully
-// implements those semantics — including a mode that APPLIES a write and
-// then destroys the socket, so the client sees a network error for a write
-// that actually committed (exactly the R03 scenario).
+// Scenarios: (a) 503 once, then success → exactly 1 row + played=1;
+// (b) response dropped after commit → retry → still 1 row + played=1;
+// (par) two parallel results with different keys → played=2;
+// (c) persistent 503 → pending queue → provider recovers → flush →
+// exactly 1 row + played=1; (d) 404 → NO legacy/table fallback at all,
+// recordsDegraded set, /health reports DEGRADED (child process), and a
+// later success clears the flag; (e) the [50,50,100] tie matrix through
+// the single-call path; (f) the KH-11 lifecycle sweep reaps stale
+// rooms/tokens/join-throttle entries and keeps fresh ones;
+// (g) matchKey exposure in the public state.
 //
-// IMPORTANT: no real key is used anywhere here — the "service key" is the
-// fake value "service-test-key", and the mock runs on localhost only.
+// IMPORTANT: no real key is used anywhere here — the "service key" is
+// the fake value "service-test-key", and the mock runs on localhost only.
 const http = require("http");
+const { spawn } = require("child_process");
+const path = require("path");
 const { randomUUID } = require("crypto");
 
 const SERVICE_KEY = "service-test-key";
@@ -24,29 +34,39 @@ function check(name, cond, extra) {
   if (cond) { passed++; console.log("  PASS " + name); }
   else { failed++; console.log("  FAIL " + name + (extra ? " — " + extra : "")); }
 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(fn, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) { if (fn()) return true; await sleep(50); }
+  return fn();
+}
 
-// ---- Mock PostgREST implementing STEP 4 semantics ----
+// ---- Mock PostgREST implementing STEP 5 record_match semantics ----
 const reqs = [];              // every request: {method, path, headers, body}
 const stats = new Map();      // userId -> {played, wins, losses, ties}
 const ledger = new Set();     // "match_key|user_id" already applied
-const matchRows = [];         // stored matches rows
-const matchIndex = new Map(); // "match_key|user_id" -> row
-let dropNextRpc = false;      // apply the RPC, then kill the socket (R03)
-let dropNextMatch = false;    // store the row, then kill the socket (R04)
-let rpcHttpError = 0;         // when >0, the RPC answers this status, no apply
+const matchRows = [];         // rows written by record_match
+let record404 = false;        // record_match does not exist (STEP 5 not run)
+let recordErrorOnce = 0;      // next record_match POST answers this status, no apply
+let recordErrorAlways = 0;    // every record_match POST answers this status, no apply
+let dropNextRecord = false;   // apply the write, then kill the socket (lost response)
 
-function applyRanked(uid, result, key) {
-  if (key) {
-    const lk = key + "|" + uid;
-    if (ledger.has(lk)) return; // idempotent: already applied for this match
-    ledger.add(lk);
-  }
-  const row = stats.get(uid) || { played: 0, wins: 0, losses: 0, ties: 0 };
+function applyRecord(body) {
+  const lk = body.p_match_key + "|" + body.p_user_id;
+  if (ledger.has(lk)) return "duplicate"; // idempotent: change nothing
+  ledger.add(lk);
+  matchRows.push({
+    user_id: body.p_user_id, players: body.p_players, my_score: body.p_my_score,
+    winner_name: body.p_winner_name, result: body.p_result, mode: body.p_mode,
+    match_key: body.p_match_key,
+  });
+  const row = stats.get(body.p_user_id) || { played: 0, wins: 0, losses: 0, ties: 0 };
   row.played += 1;
-  if (result === "win") row.wins += 1;
-  else if (result === "loss") row.losses += 1;
-  else if (result === "tie") row.ties += 1;
-  stats.set(uid, row);
+  if (body.p_result === "win") row.wins += 1;
+  else if (body.p_result === "loss") row.losses += 1;
+  else if (body.p_result === "tie") row.ties += 1;
+  stats.set(body.p_user_id, row);
+  return "recorded";
 }
 
 const mock = http.createServer((req, res) => {
@@ -59,60 +79,92 @@ const mock = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const json = (code, obj) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(obj === undefined ? "" : JSON.stringify(obj)); };
 
-    if (url.pathname === "/rest/v1/rpc/apply_ranked_result" && req.method === "POST") {
-      if (rpcHttpError) return json(rpcHttpError, { code: "XX000", message: "mock rpc error" });
-      applyRanked(body && body.p_user_id, body && body.p_result, body && body.p_match_key);
-      if (dropNextRpc) { dropNextRpc = false; req.socket.destroy(); return; } // committed, response lost
-      return json(200, null);
+    if (url.pathname === "/rest/v1/rpc/record_match") {
+      if (record404) return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
+      if (req.method === "GET") return json(400, { message: "missing arguments" }); // function exists
+      if (recordErrorAlways) return json(recordErrorAlways, { code: "XX000", message: "mock record error" });
+      if (recordErrorOnce) { const s = recordErrorOnce; recordErrorOnce = 0; return json(s, { code: "XX000", message: "mock record error" }); }
+      const outcome = applyRecord(body);
+      if (dropNextRecord) { dropNextRecord = false; req.socket.destroy(); return; } // committed, response lost
+      return json(200, outcome);
     }
-    if (url.pathname === "/rest/v1/matches" && req.method === "POST") {
-      const key = body && body.match_key;
-      const ik = key ? key + "|" + body.user_id : null;
-      const ignoreDup = String(req.headers.prefer || "").includes("resolution=ignore-duplicates");
-      if (!(ik && ignoreDup && matchIndex.has(ik))) {
-        matchRows.push(body);
-        if (ik) matchIndex.set(ik, body);
-      }
-      if (dropNextMatch) { dropNextMatch = false; req.socket.destroy(); return; } // stored, response lost
-      return json(201, "");
-    }
-    if (url.pathname === "/rest/v1/ranked_stats") {
-      if (req.method === "GET") {
-        const m = (url.searchParams.get("user_id") || "").match(/^eq\.(.+)$/);
-        const row = m ? stats.get(decodeURIComponent(m[1])) : null;
-        return json(200, row ? [Object.assign({ user_id: decodeURIComponent(m[1]) }, row)] : []);
-      }
-      if (req.method === "POST") {
-        if (body && body.user_id) stats.set(body.user_id, { played: body.played | 0, wins: body.wins | 0, losses: body.losses | 0, ties: body.ties | 0 });
-        return json(201, [body]);
-      }
-    }
+    // The v19 endpoints stay implemented so the suite can prove the v20
+    // flow never touches them.
+    if (url.pathname === "/rest/v1/rpc/apply_ranked_result") return json(200, null);
+    if (url.pathname === "/rest/v1/matches") return json(201, "");
+    if (url.pathname === "/rest/v1/ranked_stats") return json(200, []);
     return json(404, { message: "not found" });
   });
 });
 
-function rpcCalls(key) {
-  return reqs.filter((r) => r.path.includes("/rest/v1/rpc/apply_ranked_result") && (key === undefined || (r.body && r.body.p_match_key === key)));
+function recordCalls(key) {
+  return reqs.filter((r) => r.path.includes("/rest/v1/rpc/record_match") && r.method === "POST" && (key === undefined || (r.body && r.body.p_match_key === key)));
 }
-function matchPosts(key) {
-  return reqs.filter((r) => r.path.includes("/rest/v1/matches") && r.method === "POST" && (key === undefined || (r.body && r.body.match_key === key)));
+function legacyCalls() {
+  return reqs.filter((r) =>
+    r.path.includes("/rest/v1/rpc/apply_ranked_result") ||
+    (r.path.includes("/rest/v1/matches") && r.method === "POST") ||
+    r.path.includes("/rest/v1/ranked_stats"));
 }
-function tableCalls() { return reqs.filter((r) => r.path.includes("/rest/v1/ranked_stats")); }
 
 function roomOf(users) {
   return { seats: users.map((u, i) => ({ name: "P" + i, userId: u, authToken: "tok-" + u, avatar: null })) };
 }
 
+function getHealth(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 1500 }, (res) => {
+      let data = "";
+      res.on("data", (d) => { data += d; });
+      res.on("end", () => resolve(data));
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+  });
+}
+
 (async () => {
   await new Promise((res) => mock.listen(0, "127.0.0.1", res));
+  const mockBase = "http://127.0.0.1:" + mock.address().port;
   process.env.SUPABASE_SERVICE_KEY = SERVICE_KEY;
-  process.env.KHASRANA_SB_URL = "http://127.0.0.1:" + mock.address().port;
+  process.env.KHASRANA_SB_URL = mockBase;
+  process.env.KHASRANA_RECORDS_BACKOFF_MS = "5";   // keep the suite fast
+  process.env.KHASRANA_RECORDS_FLUSH_MS = "150";   // pending queue flushes quickly
   const srv = require("./server.js");
   const { recordMatchForSeat, publicState } = srv;
 
-  check("exports: SERVER_VERSION is 19", srv.SERVER_VERSION === 19, "got " + srv.SERVER_VERSION);
+  check("exports: SERVER_VERSION is 20", srv.SERVER_VERSION === 20, "got " + srv.SERVER_VERSION);
+  await sleep(80); // let the boot probe settle (mock answers 400 = present)
+  check("boot probe: records not degraded against a healthy provider", srv.recordsDegraded() === false);
 
-  // --- (a) Two parallel results, DIFFERENT match keys → played = 2 ---
+  // --- (a) 503 on the first attempt, then 200 → 1 row + played=1 ---
+  {
+    const room = roomOf(["user-503", "user-other"]);
+    const k = randomUUID();
+    recordErrorOnce = 503;
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-503");
+    check("(a) transient 503 retried: exactly 1 match row", rows.length === 1, "rows=" + rows.length);
+    check("(a) transient 503 retried: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
+    check("(a) exactly 2 record_match attempts", recordCalls(k).length === 2, "calls=" + recordCalls(k).length);
+    check("(a) nothing queued after a successful retry", srv.pendingRecordsCount() === 0);
+  }
+
+  // --- (b) Response dropped AFTER commit → retry → still 1 row + played=1 ---
+  {
+    const room = roomOf(["user-drop", "user-other"]);
+    const k = randomUUID();
+    dropNextRecord = true;
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-drop");
+    check("(b) lost response after commit: exactly 1 match row", rows.length === 1, "rows=" + rows.length);
+    check("(b) lost response after commit: played = 1, not 2", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
+    check("(b) retried with the SAME key ('duplicate' = success)", recordCalls(k).length === 2, "calls=" + recordCalls(k).length);
+  }
+
+  // --- (par) Two parallel results, DIFFERENT match keys → played = 2 ---
   {
     const room = roomOf(["user-par", "user-other"]);
     const k1 = randomUUID(), k2 = randomUUID();
@@ -121,77 +173,121 @@ function roomOf(users) {
       recordMatchForSeat(room, 0, [20, 30], 0, k2),
     ]);
     const s = stats.get("user-par");
-    check("(a) parallel different keys: played = 2", s && s.played === 2 && s.wins === 2, JSON.stringify(s));
-    const keys = rpcCalls().map((r) => r.body.p_match_key);
-    check("(a) both RPC calls carried their distinct match keys", keys.includes(k1) && keys.includes(k2), keys.join(","));
+    check("(par) parallel different keys: played = 2", s && s.played === 2 && s.wins === 2, JSON.stringify(s));
   }
 
-  // --- (b) RPC response lost AFTER commit → retry with same key → played = 1 (R03) ---
+  // --- (c) Persistent 503 → pending queue → recovery → flush → 1 row + played=1 ---
   {
-    const room = roomOf(["user-drop", "user-other"]);
+    const room = roomOf(["user-down", "user-other"]);
     const k = randomUUID();
-    dropNextRpc = true;
+    recordErrorAlways = 503;
     await recordMatchForSeat(room, 0, [10, 40], 0, k);
-    const s = stats.get("user-drop");
-    check("(b) lost RPC response: played = 1, not 2", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
-    check("(b) RPC retried with the SAME key", rpcCalls(k).length === 2, "calls=" + rpcCalls(k).length);
-    check("(b) no legacy fallback after a lost response", tableCalls().length === 0, "table calls=" + tableCalls().length);
-  }
-
-  // --- (c) Matches insert response lost → retried with same key → exactly 1 row (R04) ---
-  {
-    const room = roomOf(["user-ins", "user-other"]);
-    const k = randomUUID();
-    dropNextMatch = true;
-    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    check("(c) persistent 503: record lands in the pending queue", srv.pendingRecordsCount() === 1, "depth=" + srv.pendingRecordsCount());
+    check("(c) persistent 503: nothing written yet", matchRows.filter((r) => r.match_key === k).length === 0 && !stats.has("user-down"));
+    check("(c) all 5 attempts used the same key", recordCalls(k).length === 5, "calls=" + recordCalls(k).length);
+    recordErrorAlways = 0; // provider recovers
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 5000);
     const rows = matchRows.filter((r) => r.match_key === k);
-    check("(c) lost insert response: exactly 1 match row", rows.length === 1, "rows=" + rows.length);
-    check("(c) insert retried with the SAME key", matchPosts(k).length === 2, "posts=" + matchPosts(k).length);
-    check("(c) insert sent Prefer: resolution=ignore-duplicates",
-      matchPosts(k).every((r) => String(r.headers.prefer || "").includes("resolution=ignore-duplicates")));
-    const s = stats.get("user-ins");
-    check("(c) stats still applied once after the retried insert", s && s.played === 1, JSON.stringify(s));
+    const s = stats.get("user-down");
+    check("(c) queue flushes after recovery", flushed && rows.length === 1, "rows=" + rows.length);
+    check("(c) flushed exactly once: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
   }
 
-  // --- (d) 3-player tie at the minimum: [50,50,100] → tie / tie / loss (R07) ---
+  // --- (d) 404: NO fallback of any kind, degraded set, later success clears it ---
+  {
+    const room = roomOf(["user-404", "user-other"]);
+    const k = randomUUID();
+    const legacyBefore = legacyCalls().length;
+    record404 = true;
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    check("(d) 404: record_match attempted exactly once (no retry)", recordCalls(k).length === 1, "calls=" + recordCalls(k).length);
+    check("(d) 404: NO legacy/table fallback calls at all", legacyCalls().length === legacyBefore, "legacy=" + (legacyCalls().length - legacyBefore));
+    check("(d) 404: nothing queued, nothing written", srv.pendingRecordsCount() === 0 && !stats.has("user-404"));
+    check("(d) 404: recordsDegraded is set", srv.recordsDegraded() === true);
+    record404 = false;
+    const k2 = randomUUID();
+    await recordMatchForSeat(room, 0, [10, 40], 0, k2);
+    check("(d) first success after the 404 clears recordsDegraded", srv.recordsDegraded() === false);
+    const s = stats.get("user-404");
+    check("(d) the recovered write lands normally", s && s.played === 1, JSON.stringify(s));
+  }
+
+  // --- (d2) /health reports the records state (real child processes) ---
+  {
+    const childEnv = (port) => Object.assign({}, process.env, {
+      PORT: String(port), SUPABASE_SERVICE_KEY: SERVICE_KEY, KHASRANA_SB_URL: mockBase,
+      KHASRANA_RECORDS_BACKOFF_MS: "5", KHASRANA_RECORDS_FLUSH_MS: "150",
+    });
+    // Broken provider (record_match missing): health must say DEGRADED
+    // and the boot log must name STEP 5.
+    record404 = true;
+    const broken = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18099), stdio: ["ignore", "pipe", "pipe"] });
+    let brokenErr = "";
+    broken.stderr.on("data", (d) => { brokenErr += d; });
+    broken.stdout.on("data", (d) => { brokenErr += d; });
+    let body = null;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
+    check("(d2) health reports DEGRADED while STEP 5 is missing", !!body && body.includes("Khasrana server OK v20") && body.includes("records:DEGRADED (STEP 5 migration missing)"), JSON.stringify(body));
+    check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5"), brokenErr.slice(0, 200));
+    broken.kill();
+    // Healthy provider: health must say records:ok.
+    record404 = false;
+    const healthy = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18100), stdio: ["ignore", "pipe", "pipe"] });
+    body = null;
+    const t1 = Date.now();
+    while (Date.now() - t1 < 8000) { body = await getHealth(18100); if (body && body.includes("records:ok")) break; await sleep(150); }
+    check("(d2) health reports records:ok against a healthy provider", !!body && body.includes("Khasrana server OK v20") && body.includes("records:ok") && !body.includes("DEGRADED"), JSON.stringify(body));
+    healthy.kill();
+  }
+
+  // --- (e) 3-player tie at the minimum: [50,50,100] → tie / tie / loss, one call per seat ---
   {
     const room = roomOf(["user-t1", "user-t2", "user-t3"]);
     const k = randomUUID();
     for (let i = 0; i < 3; i++) await recordMatchForSeat(room, i, [50, 50, 100], -2, k);
     const rows = matchRows.filter((r) => r.match_key === k);
-    check("(d) three match rows, one per seat", rows.length === 3, "rows=" + rows.length);
+    check("(e) three match rows, one per seat", rows.length === 3, "rows=" + rows.length);
     const byUser = {};
     rows.forEach((r) => { byUser[r.user_id] = r; });
-    check("(d) match rows: tie / tie / loss",
+    check("(e) match rows: tie / tie / loss",
       byUser["user-t1"] && byUser["user-t1"].result === "tie" &&
       byUser["user-t2"] && byUser["user-t2"].result === "tie" &&
       byUser["user-t3"] && byUser["user-t3"].result === "loss",
       JSON.stringify(rows.map((r) => r.user_id + "=" + r.result)));
-    check("(d) winner_name stays null on a tie", rows.every((r) => r.winner_name === null));
+    check("(e) winner_name stays null on a tie", rows.every((r) => r.winner_name === null));
+    check("(e) payload carries players / my_score / mode online",
+      rows.every((r) => Array.isArray(r.players) && r.players.length === 3 && r.mode === "online") &&
+      byUser["user-t3"] && byUser["user-t3"].my_score === 100);
     const s1 = stats.get("user-t1"), s2 = stats.get("user-t2"), s3 = stats.get("user-t3");
-    check("(d) ranked: tied seats get a tie each",
+    check("(e) ranked: tied seats get a tie each",
       s1 && s1.ties === 1 && s1.played === 1 && s2 && s2.ties === 1 && s2.played === 1, JSON.stringify([s1, s2]));
-    check("(d) ranked: the seat above the minimum gets a loss",
+    check("(e) ranked: the seat above the minimum gets a loss",
       s3 && s3.losses === 1 && s3.ties === 0 && s3.played === 1, JSON.stringify(s3));
-    const results = rpcCalls(k).map((r) => r.body.p_user_id + "=" + r.body.p_result).sort();
-    check("(d) ranked calls carry the same per-seat results",
-      JSON.stringify(results) === JSON.stringify(["user-t1=tie", "user-t2=tie", "user-t3=loss"]), results.join(","));
+    check("(e) one record_match call per seat, all with the match key", recordCalls(k).length === 3, "calls=" + recordCalls(k).length);
   }
 
-  // --- (e) RPC HTTP 500: NO legacy fallback (it may have committed) ---
+  // --- (f) KH-11 lifecycle sweep: stale entries reaped, fresh ones kept ---
   {
-    const room = roomOf(["user-500", "user-other"]);
-    const k = randomUUID();
-    const tableBefore = tableCalls().length, rpcBefore = rpcCalls().length;
-    rpcHttpError = 500;
-    await recordMatchForSeat(room, 0, [10, 40], 0, k);
-    rpcHttpError = 0;
-    check("(e) HTTP 500: ranked_stats table never touched (no fallback)", tableCalls().length === tableBefore);
-    check("(e) HTTP 500: RPC not retried (retries are for network errors only)", rpcCalls().length === rpcBefore + 1, "rpc calls=" + (rpcCalls().length - rpcBefore));
-    check("(e) HTTP 500: stats unchanged", !stats.has("user-500"), JSON.stringify(stats.get("user-500")));
+    const { rooms, tokenCache, joinFailures } = srv._internals;
+    const now = Date.now();
+    const staleRoom = { code: "STALE1", phase: "matchOver", seats: [], turnTimer: null, botTimer: null, createdAt: now - 40 * 60 * 1000, lastActivity: now - 40 * 60 * 1000 };
+    const freshRoom = { code: "FRESH1", phase: "lobby", seats: [], turnTimer: null, botTimer: null, createdAt: now, lastActivity: now };
+    rooms.set("STALE1", staleRoom);
+    rooms.set("FRESH1", freshRoom);
+    tokenCache.set("tok-stale", { userId: "u-old", exp: now - 1000 });
+    tokenCache.set("tok-fresh", { userId: "u-new", exp: now + 60 * 1000 });
+    joinFailures.set("10.0.0.1", [now - 120 * 1000, now - 90 * 1000]);
+    joinFailures.set("10.0.0.2", [now]);
+    const summary = srv.sweepNow();
+    check("(f) sweep reaps the stale room", !rooms.has("STALE1") && summary.roomsReaped >= 1);
+    check("(f) sweep keeps the fresh room", rooms.has("FRESH1"));
+    check("(f) sweep reaps the expired token, keeps the fresh one", !tokenCache.has("tok-stale") && tokenCache.has("tok-fresh") && summary.tokensReaped >= 1);
+    check("(f) sweep reaps the aged-out join-throttle entry, keeps the fresh one", !joinFailures.has("10.0.0.1") && joinFailures.has("10.0.0.2") && summary.joinIpsReaped >= 1);
+    rooms.delete("FRESH1"); tokenCache.delete("tok-fresh"); joinFailures.delete("10.0.0.2");
   }
 
-  // --- (f) matchKey exposure: present once finished, null mid-match ---
+  // --- (g) matchKey exposure: present once finished, null mid-match ---
   {
     const seats = [
       { name: "A", connected: true, bot: false, avatar: null, userId: "user-t1" },
@@ -199,10 +295,13 @@ function roomOf(users) {
     ];
     const base = { code: "TEST", size: 2, theme: null, target: 100, turnTime: 20, turnDeadline: null, hostSeat: 0, seats, state: null, summary: null, lastEvent: null };
     const mid = publicState(Object.assign({}, base, { phase: "playing", matchKey: null }), 0);
-    check("(f) mid-match state carries matchKey null", mid.matchKey === null, JSON.stringify(mid.matchKey));
+    check("(g) mid-match state carries matchKey null", mid.matchKey === null, JSON.stringify(mid.matchKey));
     const fin = publicState(Object.assign({}, base, { phase: "matchOver", matchKey: "key-123" }), 0);
-    check("(f) finished state carries the matchKey", fin.matchKey === "key-123", JSON.stringify(fin.matchKey));
+    check("(g) finished state carries the matchKey", fin.matchKey === "key-123", JSON.stringify(fin.matchKey));
   }
+
+  // --- Global: the v20 trusted flow never touched the v19 endpoints ---
+  check("global: zero legacy two-step calls across the whole suite", legacyCalls().length === 0, "legacy=" + legacyCalls().length);
 
   mock.close();
   console.log("\n" + passed + " passed, " + failed + " failed");

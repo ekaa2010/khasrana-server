@@ -25,7 +25,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 19;
+const SERVER_VERSION = 20;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -34,6 +34,26 @@ const GRACE_MS = (() => {
   return Number.isInteger(v) && v >= 0 ? v : 180 * 1000;
 })();
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+// Protocol/resource guards (SD-09 audit): frame size is capped by the ws
+// layer (maxPayload on the WebSocketServer below), chat text is sliced
+// to 200 chars, failed joins are throttled per IP (noteJoinFailure), and
+// room creation is capped per socket (3, in the connection handler).
+// Server v20 adds the two guards that were missing: a GLOBAL room cap
+// (per-socket caps alone let many sockets mint rooms without bound) and
+// a per-connection message-rate ceiling (per-seat chat/emote/fx throttles
+// never bounded play/list/create floods).
+const MAX_ROOMS = (() => {
+  const v = parseInt(process.env.KHASRANA_MAX_ROOMS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 500;
+})();
+const MSG_RATE_LIMIT = (() => {
+  const v = parseInt(process.env.KHASRANA_MSG_RATE_LIMIT || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 100;
+})();
+const MSG_RATE_WINDOW_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_MSG_RATE_WINDOW_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 10 * 1000;
+})();
 
 const rooms = new Map();
 
@@ -123,19 +143,10 @@ if (!TRUSTED_RECORDS) {
 const tokenCache = new Map();
 // Token-cache hygiene (audit T19): entries already expire after 5 minutes
 // (the freshness window validateToken honours), but expired entries used
-// to sit in the map forever. A periodic sweep now removes them, and the
-// cache is capped so a flood of distinct tokens cannot grow it without
-// bound — oldest entries are evicted first.
+// to sit in the map forever. The unified lifecycle sweep (KH-11, below)
+// removes them periodically and caps the cache so a flood of distinct
+// tokens cannot grow it without bound — oldest entries evicted first.
 const TOKEN_CACHE_CAP = 5000;
-setInterval(() => {
-  const now = Date.now();
-  for (const [tok, hit] of tokenCache) if (!hit || hit.exp <= now) tokenCache.delete(tok);
-  while (tokenCache.size > TOKEN_CACHE_CAP) {
-    const oldest = tokenCache.keys().next().value;
-    if (oldest === undefined) break;
-    tokenCache.delete(oldest);
-  }
-}, 60 * 1000).unref?.();
 async function validateToken(token) {
   if (!token || typeof token !== "string" || token.length < 20) return null;
   const hit = tokenCache.get(token);
@@ -193,6 +204,12 @@ function attachAuth(room, idx, m) {
 //   - any other HTTP status: the function exists and may have committed,
 //     so falling back would risk exactly the R03 double-count. Log it
 //     and skip the stats update; the match row is already safe.
+//
+// Server v20: the match flow no longer calls this function — record_match
+// (STEP 5, below) writes the row and the increment in ONE transaction.
+// updateRankedStats is retained for compatibility; the legacy
+// player-token path in recordMatchForSeat still calls it, where it
+// no-ops because TRUSTED_RECORDS is false there.
 let rankedRpcWarned = false;
 async function updateRankedStats(userId, result, matchKey) {
   if (!TRUSTED_RECORDS) return;
@@ -259,6 +276,152 @@ async function updateRankedStatsLegacy(userId, result, headers) {
     console.error("ranked_stats error for " + userId + ":", e && e.message ? e.message : e);
   }
 }
+// ---- Trusted records v20: ONE atomic write per seat (STEP 5) ----
+// Retest v89 (V89-01/03/04/05): the v19 flow wrote the match row and the
+// ranked increment as two separate REST calls, so a lost response or a
+// transient 5xx between them could leave a row without its count (or the
+// reverse), a persistent outage lost the record after 3 attempts, and
+// the silent read-modify-write fallback for a missing RPC still raced.
+// STEP 5 (migrations/record-match-atomic.sql) replaces both calls with
+// ONE function — record_match — that performs the idempotency-ledger
+// insert, the match-row insert and the ranked increment in a single
+// transaction, keyed by the match key: a retry with the same key returns
+// 'duplicate' and changes nothing, so the server may retry freely after
+// ANY failure and the two writes can never diverge.
+const RECORDS_BACKOFF_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_BACKOFF_MS || "", 10);
+  return Number.isInteger(v) && v >= 0 ? v : 500;
+})();
+const RECORDS_FLUSH_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_FLUSH_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 30 * 1000;
+})();
+const RECORDS_MAX_PENDING_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_MAX_PENDING_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 2 * 60 * 60 * 1000;
+})();
+const RECORD_MAX_ATTEMPTS = 5;
+// True while record_match is known to be missing (the boot probe or a
+// call returned 404). Surfaced on /health; cleared by the first
+// successful record_match call.
+let recordsDegraded = false;
+// Records whose provider calls kept failing: retried by the flusher
+// below until they land or age out. The queue is IN MEMORY — a process
+// restart loses it, an accepted limitation of the same class as the
+// in-memory rooms (a restart already drops every live room with it).
+const pendingRecords = new Map(); // "match_key|user_id" -> {rec, firstFailedAt}
+
+function recordsMigrationError(what) {
+  console.error("ERROR [records] " + what + " — run migrations/record-match-atomic.sql (STEP 5) in the Supabase SQL Editor");
+}
+
+// One record_match attempt. Outcomes:
+//   "ok"      — recorded OR duplicate; either way the record is durably
+//               in and the count applied exactly once.
+//   "missing" — HTTP 404: the function does not exist. Never retried and
+//               NEVER falls back to the old two-step or read-modify-write
+//               writes (that fallback is exactly what raced, V89-03).
+//   "fatal"   — other 4xx: the request itself is rejected; retrying
+//               cannot help.
+//   "retry"   — network error or 5xx: the call may or may not have
+//               committed; retrying with the same key is safe because
+//               the function is idempotent per (match_key, user_id).
+async function callRecordMatchOnce(rec) {
+  let r;
+  try {
+    r = await fetch(SB_URL + "/rest/v1/rpc/record_match", {
+      method: "POST",
+      headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        p_match_key: rec.matchKey, p_user_id: rec.userId, p_result: rec.result,
+        p_players: rec.players, p_my_score: rec.myScore, p_winner_name: rec.winnerName, p_mode: rec.mode,
+      }),
+    });
+  } catch (e) {
+    return "retry";
+  }
+  if (r.ok) {
+    if (recordsDegraded) {
+      recordsDegraded = false;
+      console.log("[records] record_match reachable again — records state ok");
+    }
+    return "ok";
+  }
+  if (r.status === 404) {
+    if (!recordsDegraded) {
+      recordsDegraded = true;
+      recordsMigrationError("record_match function is missing (HTTP 404) — match records are NOT being written");
+    }
+    return "missing";
+  }
+  if (r.status >= 500) return "retry";
+  console.error("[records] record_match rejected for " + rec.userId + " (HTTP " + r.status + ") — not retryable");
+  return "fatal";
+}
+
+// Up to maxAttempts tries with exponential backoff; only "retry"
+// outcomes consume another attempt. Returns the final outcome.
+async function attemptRecordMatch(rec, maxAttempts) {
+  let outcome = "retry";
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    outcome = await callRecordMatchOnce(rec);
+    if (outcome !== "retry") return outcome;
+    if (attempt < maxAttempts) await new Promise((res) => setTimeout(res, RECORDS_BACKOFF_MS * Math.pow(2, attempt - 1)));
+  }
+  return outcome;
+}
+
+function enqueuePendingRecord(rec) {
+  const key = rec.matchKey + "|" + rec.userId;
+  if (pendingRecords.has(key)) return;
+  pendingRecords.set(key, { rec, firstFailedAt: Date.now() });
+  console.log("[records] record queued for retry (match_key " + rec.matchKey + ", user " + rec.userId + ") — pending queue depth: " + pendingRecords.size);
+}
+
+// Pending-queue flusher: keeps retrying queued records with the same
+// match keys until the provider recovers. An entry the provider answers
+// definitively (missing/fatal) or that stays undeliverable past
+// RECORDS_MAX_PENDING_MS (~2h) is dropped with a loud log so it can be
+// reconciled by hand — it is never silently forgotten.
+setInterval(async () => {
+  if (!pendingRecords.size) return;
+  const now = Date.now();
+  for (const [key, entry] of Array.from(pendingRecords)) {
+    const outcome = await callRecordMatchOnce(entry.rec);
+    if (outcome === "ok") {
+      pendingRecords.delete(key);
+      console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
+    } else if (outcome === "missing" || outcome === "fatal") {
+      pendingRecords.delete(key);
+      console.error("[records] pending record DROPPED (match_key " + entry.rec.matchKey + ", user " + entry.rec.userId + ") — provider answered " + outcome + "; reconcile manually");
+    } else if (now - entry.firstFailedAt > RECORDS_MAX_PENDING_MS) {
+      pendingRecords.delete(key);
+      console.error("[records] pending record LOST (match_key " + entry.rec.matchKey + ", user " + entry.rec.userId + ") — undeliverable for over " + Math.round(RECORDS_MAX_PENDING_MS / 60000) + " minutes; reconcile manually");
+    }
+  }
+}, RECORDS_FLUSH_MS).unref?.();
+
+// Boot probe: a GET on the function URL returns 404 only when the
+// function does not exist (PostgREST answers 400 for the missing
+// arguments when it does), so any other status means "present". An
+// unreachable provider at boot proves nothing either way — the first
+// real record call settles the state.
+async function probeRecordMatch() {
+  try {
+    const r = await fetch(SB_URL + "/rest/v1/rpc/record_match", {
+      method: "GET",
+      headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY },
+    });
+    if (r.status === 404) {
+      recordsDegraded = true;
+      recordsMigrationError("record_match function is missing at boot (HTTP 404) — match records will NOT be written until it exists");
+    }
+  } catch (e) {
+    console.warn("[records] boot probe could not reach the records provider (" + (e && e.message ? e.message : e) + ") — state settles on the first record call");
+  }
+}
+if (TRUSTED_RECORDS) probeRecordMatch();
+
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
   try {
     const s = room.seats[seatIdx];
@@ -267,69 +430,83 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
     // player's own (possibly stale) token is no longer needed; without it
     // the old player-token path still needs the token.
     if (!TRUSTED_RECORDS && !s.authToken) return;
-  const players = totals.map((score, i) => ({
-    name: room.seats[i] ? room.seats[i].name : "لاعب",
-    score,
-    avatar: room.seats[i] ? room.seats[i].avatar || null : null,
-  }));
-  // Per-seat result (retest v88 R07): winnerSeat >= 0 is a plain win/loss.
-  // winnerSeat === -2 is the engine's tie AT THE MINIMUM total: only the
-  // seats sitting on that minimum drew — a seat above it lost the match
-  // (totals [50,50,100] record tie/tie/loss, not tie for all three).
-  // winner_name stays null on any tie (audit T6).
-  let result;
-  if (winnerSeat >= 0) result = seatIdx === winnerSeat ? "win" : "loss";
-  else result = totals[seatIdx] === Math.min(...totals) ? "tie" : "loss";
-  const body = {
-    user_id: s.userId, players, my_score: totals[seatIdx],
-    winner_name: winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
-    result, mode: "online",
-  };
-  // Server v19 (retest v88 R04/R05): the trusted row carries the match's
-  // stable key; the partial unique index on (match_key, user_id) plus
-  // Prefer: resolution=ignore-duplicates makes a retry after a lost
-  // response a no-op instead of a duplicate row. The key is a trusted-
-  // records feature (STEP 4 column), so the legacy player-token path
-  // keeps writing keyless rows exactly as before.
-  if (TRUSTED_RECORDS && matchKey) body.match_key = matchKey;
-  // Trusted write headers: the service key replaces the player token
-  // entirely (audit T3/F2). Fallback keeps today's player-token headers.
-  const writeHeaders = TRUSTED_RECORDS
-    ? { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY }
-    : { apikey: SB_ANON, Authorization: "Bearer " + s.authToken };
-  // Retry on network errors and 5xx, up to 3 attempts total with the
-  // SAME key (audit T7 + v19): thanks to the key, retrying a write whose
-  // response was lost is safe. Other HTTP statuses are not retried —
-  // repeating them cannot succeed.
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    let r;
-    try {
-      r = await fetch(SB_URL + "/rest/v1/matches", {
-        method: "POST",
-        headers: Object.assign({}, writeHeaders, {
-          "Content-Type": "application/json",
-          Prefer: "resolution=ignore-duplicates",
-        }),
-        body: JSON.stringify(body),
-      });
-    } catch (e) {
-      console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "/3):", e && e.message ? e.message : e);
-      if (attempt < 3) { await new Promise((res) => setTimeout(res, 1000)); continue; }
-      console.error("match record LOST for seat " + seatIdx + " after 3 attempts (network) — match_key " + (matchKey || "none"));
+    const players = totals.map((score, i) => ({
+      name: room.seats[i] ? room.seats[i].name : "لاعب",
+      score,
+      avatar: room.seats[i] ? room.seats[i].avatar || null : null,
+    }));
+    // Per-seat result (retest v88 R07): winnerSeat >= 0 is a plain win/loss.
+    // winnerSeat === -2 is the engine's tie AT THE MINIMUM total: only the
+    // seats sitting on that minimum drew — a seat above it lost the match
+    // (totals [50,50,100] record tie/tie/loss, not tie for all three).
+    // winner_name stays null on any tie (audit T6).
+    let result;
+    if (winnerSeat >= 0) result = seatIdx === winnerSeat ? "win" : "loss";
+    else result = totals[seatIdx] === Math.min(...totals) ? "tie" : "loss";
+    const winnerName = winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null;
+
+    if (TRUSTED_RECORDS) {
+      // Server v20: ONE atomic record_match call per seat (STEP 5) — the
+      // match row, the ranked increment and the idempotency ledger entry
+      // commit together or not at all. A caller that has no match key
+      // (direct/test calls) gets a fresh one: still exactly-once for
+      // that call, and every retry of it reuses the same key.
+      const rec = {
+        matchKey: matchKey || crypto.randomUUID(),
+        userId: s.userId, result, players,
+        myScore: totals[seatIdx], winnerName, mode: "online",
+      };
+      const outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS);
+      if (outcome === "retry") {
+        console.error("[records] record_match unreachable after " + RECORD_MAX_ATTEMPTS + " attempts for " + s.userId + " — record queued for retry");
+        enqueuePendingRecord(rec);
+      }
       return;
     }
-    if (r.ok) {
-      // The match row is safely written; now the trusted stats update.
-      // A ranked_stats failure must never lose the match row, so it is
-      // fire-and-forget inside its own try/catch.
-      await updateRankedStats(s.userId, result, matchKey);
-      return;
+
+    // Legacy player-token path (trusted records off): unchanged from
+    // v19 — the player's own token writes their match row, keyless,
+    // with the same retry discipline. No ranked stats are written on
+    // this path (updateRankedStats no-ops without the service key).
+    const body = {
+      user_id: s.userId, players, my_score: totals[seatIdx],
+      winner_name: winnerName,
+      result, mode: "online",
+    };
+    // Fallback keeps today's player-token headers.
+    const writeHeaders = { apikey: SB_ANON, Authorization: "Bearer " + s.authToken };
+    // Retry on network errors and 5xx, up to 3 attempts total (audit
+    // T7): a write whose response was lost may be repeated safely here
+    // because this path has no ranked side effects. Other HTTP statuses
+    // are not retried — repeating them cannot succeed.
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      let r;
+      try {
+        r = await fetch(SB_URL + "/rest/v1/matches", {
+          method: "POST",
+          headers: Object.assign({}, writeHeaders, {
+            "Content-Type": "application/json",
+            Prefer: "resolution=ignore-duplicates",
+          }),
+          body: JSON.stringify(body),
+        });
+      } catch (e) {
+        console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "/3):", e && e.message ? e.message : e);
+        if (attempt < 3) { await new Promise((res) => setTimeout(res, 1000)); continue; }
+        console.error("match record LOST for seat " + seatIdx + " after 3 attempts (network) — match_key " + (matchKey || "none"));
+        return;
+      }
+      if (r.ok) {
+        // Fire-and-forget inside its own try/catch (and a no-op without
+        // trusted records): a stats failure must never lose the row.
+        await updateRankedStats(s.userId, result, matchKey);
+        return;
+      }
+      console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + "/3)");
+      if (r.status < 500) return;
+      if (attempt < 3) await new Promise((res) => setTimeout(res, 1000));
+      else console.error("match record LOST for seat " + seatIdx + " after 3 attempts (HTTP " + r.status + ") — match_key " + (matchKey || "none"));
     }
-    console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + "/3)");
-    if (r.status < 500) return;
-    if (attempt < 3) await new Promise((res) => setTimeout(res, 1000));
-    else console.error("match record LOST for seat " + seatIdx + " after 3 attempts (HTTP " + r.status + ") — match_key " + (matchKey || "none"));
-  }
   } catch (e) { console.error("match record failed for seat " + seatIdx + ":", e && e.message ? e.message : e); }
 }
 function broadcastAll(room, obj) {
@@ -584,8 +761,12 @@ const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     // No live room count here (audit T8): the health route is public and
-    // used to advertise exactly how many rooms exist to probe.
-    res.end("Khasrana server OK v" + SERVER_VERSION);
+    // used to advertise exactly how many rooms exist to probe. Server v20
+    // adds the trusted-records state (STEP 5): "records:ok" normally, or
+    // the DEGRADED marker while record_match is known to be missing.
+    res.end("Khasrana server OK v" + SERVER_VERSION + (TRUSTED_RECORDS
+      ? (recordsDegraded ? " records:DEGRADED (STEP 5 migration missing)" : " records:ok")
+      : ""));
   } else { res.writeHead(404); res.end(); }
 });
 
@@ -626,12 +807,8 @@ function destroyRoom(room) {
   room.seats.forEach((s) => { if (s) clearGrace(s); });
   rooms.delete(room.code);
 }
-setInterval(() => {
-  const now = Date.now();
-  rooms.forEach((room) => {
-    if (now - (room.lastActivity || room.createdAt || 0) > ROOM_IDLE_MS) destroyRoom(room);
-  });
-}, 60 * 1000).unref?.();
+// The periodic pass that reaps idle rooms lives in the unified lifecycle
+// sweep (KH-11) below, alongside the token-cache and join-throttle reaps.
 
 // Failed-join throttle (audit T8): room codes are six characters from a
 // 31-symbol alphabet, and blind code-guessing is choked off per source
@@ -644,6 +821,49 @@ function noteJoinFailure(ip) {
   joinFailures.set(ip, arr);
   return arr.length > 10;
 }
+
+// ---- Unified lifecycle sweep (KH-11) ----
+// ONE periodic pass reaps every structure that could otherwise grow for
+// the life of the process:
+//   - rooms idle past ROOM_IDLE_MS, whatever their phase — finished
+//     matches (phase matchOver) and abandoned lobbies included, since
+//     every room tracks lastActivity the same way;
+//   - expired auth-token cache entries, plus the hard cap (oldest first);
+//   - failed-join throttle entries whose timestamps have all aged out —
+//     the timestamps were filtered on write, but the per-IP map entry
+//     itself used to live forever.
+// Disconnected seats are reaped by their own grace timers (expireGrace
+// frees lobby seats / converts match seats to bots), and scheduleCleanup
+// routes through destroyRoom so a room's timers die with the room.
+// A debug line reports what each pass reaped (silent when it reaped
+// nothing). sweepLifecycle is exported as sweepNow for the test suites.
+function sweepLifecycle() {
+  const now = Date.now();
+  let roomsReaped = 0, tokensReaped = 0, joinIpsReaped = 0;
+  rooms.forEach((room) => {
+    if (now - (room.lastActivity || room.createdAt || 0) > ROOM_IDLE_MS) { destroyRoom(room); roomsReaped++; }
+  });
+  for (const [tok, hit] of tokenCache) {
+    if (!hit || hit.exp <= now) { tokenCache.delete(tok); tokensReaped++; }
+  }
+  while (tokenCache.size > TOKEN_CACHE_CAP) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest === undefined) break;
+    tokenCache.delete(oldest);
+    tokensReaped++;
+  }
+  for (const [ip, arr] of joinFailures) {
+    const fresh = arr.filter((t) => now - t < 60 * 1000);
+    if (!fresh.length) { joinFailures.delete(ip); joinIpsReaped++; }
+    else if (fresh.length !== arr.length) joinFailures.set(ip, fresh);
+  }
+  if (roomsReaped || tokensReaped || joinIpsReaped) {
+    console.log("[sweep] reaped " + roomsReaped + " room(s), " + tokensReaped + " token-cache entry(ies), " + joinIpsReaped + " join-throttle entry(ies)"
+      + " — rooms=" + rooms.size + " tokens=" + tokenCache.size + " joinIps=" + joinFailures.size);
+  }
+  return { roomsReaped, tokensReaped, joinIpsReaped };
+}
+setInterval(sweepLifecycle, 60 * 1000).unref?.();
 
 wss.on("connection", (ws, req) => {
   ws.isAlive = true;
@@ -658,8 +878,22 @@ wss.on("connection", (ws, req) => {
   const clientIp = (req && req.socket && req.socket.remoteAddress) || "unknown";
   let roomsCreated = 0; // per-socket room-creation cap (audit T8)
   let myRoom = null;
+  // Per-connection message-rate ceiling (SD-09): every frame counts,
+  // valid or not — the per-seat chat/emote/fx throttles never bounded a
+  // raw play/list/create flood. Legit play is a handful of messages a
+  // second at most; past the ceiling the socket is simply terminated.
+  let msgWindowStart = Date.now();
+  let msgCount = 0;
 
   ws.on("message", (raw) => {
+    const nowMs = Date.now();
+    if (nowMs - msgWindowStart >= MSG_RATE_WINDOW_MS) { msgWindowStart = nowMs; msgCount = 0; }
+    msgCount++;
+    if (msgCount > MSG_RATE_LIMIT) {
+      console.warn("[guards] message-rate ceiling hit (" + MSG_RATE_LIMIT + "/" + MSG_RATE_WINDOW_MS + "ms) — terminating a socket from " + clientIp);
+      try { ws.terminate(); } catch { }
+      return;
+    }
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
     if (!m || typeof m !== "object" || Array.isArray(m)) return;
@@ -679,6 +913,10 @@ wss.on("connection", (ws, req) => {
     }
 
     if (m.t === "create") {
+      // Global room cap (SD-09): the per-socket cap alone lets a crowd
+      // of sockets mint rooms without bound and grow the rooms map (and
+      // the sweep's work) forever.
+      if (rooms.size >= MAX_ROOMS) return err("السيرفر مليان غرف دلوقتي — جرب كمان شوية.", "server-full");
       if (roomsCreated >= 3) return err("وصلت لحد إنشاء الغرف من الاتصال ده — اقفل وافتح من جديد لو محتاج غرفة تانية.", "too-many-rooms");
       roomsCreated++;
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
@@ -930,7 +1168,8 @@ function handleLeave(room, seat, ws) {
 
 function scheduleCleanup(room) {
   setTimeout(() => {
-    if (room.seats.every((s) => s.bot || !s.connected)) rooms.delete(room.code);
+    if (rooms.get(room.code) !== room) return; // already gone (or the code was reused)
+    if (room.seats.every((s) => s.bot || !s.connected)) destroyRoom(room);
   }, 30 * 60 * 1000).unref?.();
 }
 
@@ -948,4 +1187,13 @@ setInterval(() => {
 if (require.main === module) {
   server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
 }
-module.exports = { recordMatchForSeat, publicState, SERVER_VERSION };
+module.exports = {
+  recordMatchForSeat, publicState, SERVER_VERSION,
+  // Server v20 test/observability hooks: the records state for /health
+  // assertions, the pending-queue depth, one manual lifecycle-sweep
+  // pass, and the live maps the sweep maintains.
+  recordsDegraded: () => recordsDegraded,
+  pendingRecordsCount: () => pendingRecords.size,
+  sweepNow: sweepLifecycle,
+  _internals: { rooms, tokenCache, joinFailures, pendingRecords },
+};
