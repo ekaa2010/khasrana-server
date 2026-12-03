@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 22;
+const SERVER_VERSION = 23;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -1173,6 +1173,9 @@ function verifyClient(info, cb) {
   // limits above are the load-bearing protections.
   if (origin === "null") return cb(true);
   if (origin.startsWith("https://ekaa2010.github.io")) return cb(true);
+  // The game's own domain (live 2026-12-03): web players on khasrana.com
+  // were refused with 403 until these two lines shipped (server v23).
+  if (origin === "https://khasrana.com" || origin === "https://www.khasrana.com") return cb(true);
   try {
     const u = new URL(origin);
     if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1") return cb(true);

@@ -216,7 +216,7 @@ function wsClient(port) {
   let recordMatchForSeat = srv.recordMatchForSeat;
   let publicState = srv.publicState;
 
-  check("exports: SERVER_VERSION is 22", srv.SERVER_VERSION === 22, "got " + srv.SERVER_VERSION);
+  check("exports: SERVER_VERSION is 23", srv.SERVER_VERSION === 23, "got " + srv.SERVER_VERSION);
   // Boot probe (production regression): PostgREST 404s a parameterless
   // GET on record_match even when the function exists, so the probe must
   // be a POST sentinel that fails inside the function's own validation.
@@ -384,7 +384,7 @@ function wsClient(port) {
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
     check("(d2) health reports DEGRADED + pending depth while STEP 5 is missing",
-      !!body && body.includes("Khasrana server OK v22") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
+      !!body && body.includes("Khasrana server OK v23") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
       JSON.stringify(body));
     check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5") && brokenErr.includes("missing at boot"), brokenErr.slice(0, 200));
     broken.kill();
@@ -395,7 +395,7 @@ function wsClient(port) {
     const t1 = Date.now();
     while (Date.now() - t1 < 8000) { body = await getHealth(18100); if (body && body.includes("records:ok")) break; await sleep(150); }
     check("(d2) health reports records:ok + pending depth against a healthy provider",
-      !!body && body.includes("Khasrana server OK v22") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
+      !!body && body.includes("Khasrana server OK v23") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
       JSON.stringify(body));
     healthy.kill();
   }
