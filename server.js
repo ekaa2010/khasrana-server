@@ -25,6 +25,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
+const SERVER_VERSION = 19;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -62,6 +63,9 @@ function publicState(room, viewerSeat) {
     turnTime: room.turnTime,
     turnEndsIn: room.phase === "playing" && room.turnDeadline ? Math.max(0, room.turnDeadline - Date.now()) : null,
     yourSeat: viewerSeat, host: room.hostSeat,
+    // Server v19: the finished match's idempotency key, so clients can
+    // dedupe their local history/stats by it. Null until the match ends.
+    matchKey: room.matchKey || null,
     seats: room.seats.map((s) => ({ name: s.name, connected: s.connected, avatar: s.avatar || null, uid: s.userId || null, photoUrl: s.photoUrl || null })),
   };
   if (!S) return base;
@@ -174,31 +178,50 @@ function attachAuth(room, idx, m) {
 // (migrations/trusted-records-atomic.sql, STEP 3) — a single
 // INSERT ... ON CONFLICT that increments in one statement. The v16
 // read-modify-write lost increments when two matches for the same player
-// ended in parallel (retest R02 / TR-03). If the RPC is not there yet
-// (migration not run), we fall back to the old read-modify-write and warn
-// once per process.
+// ended in parallel (retest R02 / TR-03).
+//
+// Server v19 (retest v88 R02/R03): the call now goes to the 3-arg RPC
+// (migrations/trusted-records-idempotent.sql, STEP 4) carrying the
+// match's stable key; the ranked_applied ledger makes the increment
+// idempotent per (match_key, user_id). Retry policy, chosen so a retry
+// can never double-count:
+//   - fetch THROWS (network error — the RPC may or may not have
+//     committed): retry the SAME RPC with the SAME key, up to 3 attempts
+//     total. The ledger turns a retry after a hidden commit into a no-op.
+//   - HTTP 404 (function missing — STEP 4 not run yet): fall back ONCE
+//     to the legacy read-modify-write below, with the one-time warning.
+//   - any other HTTP status: the function exists and may have committed,
+//     so falling back would risk exactly the R03 double-count. Log it
+//     and skip the stats update; the match row is already safe.
 let rankedRpcWarned = false;
-async function updateRankedStats(userId, result) {
+async function updateRankedStats(userId, result, matchKey) {
   if (!TRUSTED_RECORDS) return;
   const headers = { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY };
-  try {
-    const r = await fetch(SB_URL + "/rest/v1/rpc/apply_ranked_result", {
-      method: "POST",
-      headers: Object.assign({}, headers, { "Content-Type": "application/json" }),
-      body: JSON.stringify({ p_user_id: userId, p_result: result }),
-    });
+  const payload = JSON.stringify({ p_user_id: userId, p_result: result, p_match_key: matchKey || null });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let r;
+    try {
+      r = await fetch(SB_URL + "/rest/v1/rpc/apply_ranked_result", {
+        method: "POST",
+        headers: Object.assign({}, headers, { "Content-Type": "application/json" }),
+        body: payload,
+      });
+    } catch (e) {
+      if (attempt < 3) { await new Promise((res) => setTimeout(res, 300 * attempt)); continue; }
+      console.error("apply_ranked_result unreachable after 3 attempts for " + userId + " (" + (e && e.message ? e.message : e) + ") — stats skipped, match row unaffected");
+      return;
+    }
     if (r.ok) return;
-    if (!rankedRpcWarned) {
-      rankedRpcWarned = true;
-      console.warn("apply_ranked_result RPC unavailable (HTTP " + r.status + ") — falling back to read-modify-write; run migrations/trusted-records-atomic.sql (STEP 3) in the Supabase SQL Editor");
+    if (r.status === 404) {
+      if (!rankedRpcWarned) {
+        rankedRpcWarned = true;
+        console.warn("apply_ranked_result (3-arg) not found — falling back to read-modify-write; run migrations/trusted-records-idempotent.sql (STEP 4) in the Supabase SQL Editor");
+      }
+      return updateRankedStatsLegacy(userId, result, headers);
     }
-  } catch (e) {
-    if (!rankedRpcWarned) {
-      rankedRpcWarned = true;
-      console.warn("apply_ranked_result RPC unreachable (" + (e && e.message ? e.message : e) + ") — falling back to read-modify-write; run migrations/trusted-records-atomic.sql (STEP 3) in the Supabase SQL Editor");
-    }
+    console.error("apply_ranked_result failed for " + userId + " (HTTP " + r.status + ") — stats skipped, no fallback (the call may have committed)");
+    return;
   }
-  return updateRankedStatsLegacy(userId, result, headers);
 }
 async function updateRankedStatsLegacy(userId, result, headers) {
   try {
@@ -236,7 +259,7 @@ async function updateRankedStatsLegacy(userId, result, headers) {
     console.error("ranked_stats error for " + userId + ":", e && e.message ? e.message : e);
   }
 }
-async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
+async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
   try {
     const s = room.seats[seatIdx];
     if (!s || !s.userId) return;
@@ -249,41 +272,63 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
     score,
     avatar: room.seats[i] ? room.seats[i].avatar || null : null,
   }));
-  const result = winnerSeat === -2 ? "tie" : seatIdx === winnerSeat ? "win" : "loss";
+  // Per-seat result (retest v88 R07): winnerSeat >= 0 is a plain win/loss.
+  // winnerSeat === -2 is the engine's tie AT THE MINIMUM total: only the
+  // seats sitting on that minimum drew — a seat above it lost the match
+  // (totals [50,50,100] record tie/tie/loss, not tie for all three).
+  // winner_name stays null on any tie (audit T6).
+  let result;
+  if (winnerSeat >= 0) result = seatIdx === winnerSeat ? "win" : "loss";
+  else result = totals[seatIdx] === Math.min(...totals) ? "tie" : "loss";
   const body = {
     user_id: s.userId, players, my_score: totals[seatIdx],
-    // winnerSeat === -2 is the engine's tie: nobody won, so winner_name
-    // stays null and EVERY seat records a "tie" (audit T6) — a drawn
-    // match used to be written as a loss for both players.
     winner_name: winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
     result, mode: "online",
   };
+  // Server v19 (retest v88 R04/R05): the trusted row carries the match's
+  // stable key; the partial unique index on (match_key, user_id) plus
+  // Prefer: resolution=ignore-duplicates makes a retry after a lost
+  // response a no-op instead of a duplicate row. The key is a trusted-
+  // records feature (STEP 4 column), so the legacy player-token path
+  // keeps writing keyless rows exactly as before.
+  if (TRUSTED_RECORDS && matchKey) body.match_key = matchKey;
   // Trusted write headers: the service key replaces the player token
   // entirely (audit T3/F2). Fallback keeps today's player-token headers.
   const writeHeaders = TRUSTED_RECORDS
     ? { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY }
     : { apikey: SB_ANON, Authorization: "Bearer " + s.authToken };
-  // Check the response and retry once (audit T7): a failed write used to
-  // vanish silently — no log, no retry, a win missing from history.
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // Retry on network errors and 5xx, up to 3 attempts total with the
+  // SAME key (audit T7 + v19): thanks to the key, retrying a write whose
+  // response was lost is safe. Other HTTP statuses are not retried —
+  // repeating them cannot succeed.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let r;
     try {
-      const r = await fetch(SB_URL + "/rest/v1/matches", {
+      r = await fetch(SB_URL + "/rest/v1/matches", {
         method: "POST",
-        headers: Object.assign({}, writeHeaders, { "Content-Type": "application/json" }),
+        headers: Object.assign({}, writeHeaders, {
+          "Content-Type": "application/json",
+          Prefer: "resolution=ignore-duplicates",
+        }),
         body: JSON.stringify(body),
       });
-      if (r.ok) {
-        // The match row is safely written; now the trusted stats update.
-        // A ranked_stats failure must never lose the match row, so it is
-        // fire-and-forget inside its own try/catch.
-        await updateRankedStats(s.userId, result);
-        return;
-      }
-      console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + ")");
     } catch (e) {
-      console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "):", e && e.message ? e.message : e);
+      console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "/3):", e && e.message ? e.message : e);
+      if (attempt < 3) { await new Promise((res) => setTimeout(res, 1000)); continue; }
+      console.error("match record LOST for seat " + seatIdx + " after 3 attempts (network) — match_key " + (matchKey || "none"));
+      return;
     }
-    if (attempt < 2) await new Promise((res) => setTimeout(res, 1000));
+    if (r.ok) {
+      // The match row is safely written; now the trusted stats update.
+      // A ranked_stats failure must never lose the match row, so it is
+      // fire-and-forget inside its own try/catch.
+      await updateRankedStats(s.userId, result, matchKey);
+      return;
+    }
+    console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + "/3)");
+    if (r.status < 500) return;
+    if (attempt < 3) await new Promise((res) => setTimeout(res, 1000));
+    else console.error("match record LOST for seat " + seatIdx + " after 3 attempts (HTTP " + r.status + ") — match_key " + (matchKey || "none"));
   }
   } catch (e) { console.error("match record failed for seat " + seatIdx + ":", e && e.message ? e.message : e); }
 }
@@ -309,6 +354,7 @@ function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
 function startMatch(room) {
   room.state = engine.newMatch(room.seats.map((s) => s.name), room.target);
   room.recorded = false;
+  room.matchKey = null;
   room.summary = null;
   room.lastEvent = null;
   engine.startRound(room.state);
@@ -343,7 +389,12 @@ function applyPlay(room, seat, cardId, picks) {
     room.turnDeadline = null;
     if (res.roundOver.matchOver && !room.recorded) {
       room.recorded = true;
-      for (let i = 0; i < room.seats.length; i++) recordMatchForSeat(room, i, res.roundOver.totals, res.roundOver.winner);
+      // Server v19: ONE idempotency key for the whole finished match —
+      // every seat's match row and ranked increment is keyed by it, and
+      // clients see it in the state/summary to dedupe their local records.
+      room.matchKey = crypto.randomUUID();
+      res.roundOver.matchKey = room.matchKey;
+      for (let i = 0; i < room.seats.length; i++) recordMatchForSeat(room, i, res.roundOver.totals, res.roundOver.winner, room.matchKey);
     }
   }
   syncTurn(room);
@@ -534,7 +585,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     // No live room count here (audit T8): the health route is public and
     // used to advertise exactly how many rooms exist to probe.
-    res.end("Khasrana server OK");
+    res.end("Khasrana server OK v" + SERVER_VERSION);
   } else { res.writeHead(404); res.end(); }
 });
 
@@ -638,7 +689,7 @@ wss.on("connection", (ws, req) => {
         turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
         seats: Array.from({ length: size }, () => ({ name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
-        state: null, summary: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
+        state: null, summary: null, matchKey: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
       };
       room.seats[0] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, 0, m);
@@ -897,4 +948,4 @@ setInterval(() => {
 if (require.main === module) {
   server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
 }
-module.exports = { recordMatchForSeat };
+module.exports = { recordMatchForSeat, publicState, SERVER_VERSION };
