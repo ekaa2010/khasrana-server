@@ -68,3 +68,11 @@
 --       allowed_mime_types = image/png, image/jpeg, image/webp, image/gif
 --       file_size_limit    = 5242880 (5 MB)
 -- (Verified by probe: HTML upload -> 400; PNG upload -> 200.)
+
+-- STEP 4 (2026-12-03, server v19) — idempotent match writes:
+-- matches.match_key column; UNIQUE index matches_match_key_uidx on
+-- (match_key, user_id) WHERE match_key IS NOT NULL; table ranked_applied
+-- (PK (match_key, user_id), RLS on, no policies — service role only);
+-- apply_ranked_result(uuid, text, text) is the idempotent 3-arg version,
+-- the 2-arg version delegates with a NULL key. Full DDL:
+-- migrations/trusted-records-idempotent.sql.
