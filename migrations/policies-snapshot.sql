@@ -90,3 +90,12 @@
 -- existing policies (the server's rows arrive via the function's
 -- security-definer context). Full DDL:
 -- migrations/record-match-atomic.sql.
+
+-- STEP 6 (2026-12-03, server v21) — durable pending-records mirror:
+-- table pending_records (PK (match_key, user_id), payload jsonb,
+-- created_at; RLS on, NO policies — service role only). The server
+-- mirrors every queued (undelivered) match record here in addition to
+-- its local file outbox, and on boot reads the table back and delivers
+-- everything through the idempotent record_match (STEP 5), deleting
+-- each mirror row only after confirmed delivery. No other policy
+-- changes. Full DDL: migrations/pending-records-mirror.sql.
