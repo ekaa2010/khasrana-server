@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
+const { chatBlocked } = require("./chatfilter");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
 // Theme ids as the client sends them: tables t1–t25, cards c1–c25. The
 // two halves are validated INDEPENDENTLY (audit T5): the old single regex
@@ -666,6 +667,10 @@ wss.on("connection", (ws, req) => {
     if (m.t === "chat") {
       const text = String(m.text || "").trim().slice(0, 200);
       if (!text) return;
+      // Chat moderation (rashed 2026-12-03): no links, no profanity. The
+      // message is dropped and only the sender is told why.
+      const blocked = chatBlocked(text);
+      if (blocked) return err("🚫 الرسالة دي مينفعش تتبعت في الشات — الروابط والألفاظ الخارجة ممنوعة.", "chat-blocked");
       const now = Date.now();
       if (room.lastChatAt && room.lastChatAt[seat] && now - room.lastChatAt[seat] < 300) return;
       (room.lastChatAt = room.lastChatAt || {})[seat] = now;
