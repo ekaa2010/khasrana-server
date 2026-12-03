@@ -101,10 +101,20 @@ const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "neg
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 
 // ---- Accounts (Supabase): validate player tokens, record match results ----
-// No service key anywhere: tokens are validated against the Auth API and match
-// rows are inserted with each player's own token (RLS allows insert-own only).
-const SB_URL = "https://ooyloaobatemfguiwyew.supabase.co";
+// Player tokens are validated against the Auth API. Online match rows and
+// the competitive leaderboard stats are written by the SERVER with the
+// service-role key (audit T3/F2 — the leaderboard was proven forgeable
+// while clients wrote their own rows). The key lives ONLY in the Render
+// environment variable SUPABASE_SERVICE_KEY: never in code, never in a
+// repo, never in a log. Without it the server falls back to the old
+// player-token writes (and warns once at startup).
+const SB_URL = process.env.KHASRANA_SB_URL || "https://ooyloaobatemfguiwyew.supabase.co";
 const SB_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
+const SB_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
+const TRUSTED_RECORDS = SB_SERVICE_KEY.length > 0;
+if (!TRUSTED_RECORDS) {
+  console.warn("SUPABASE_SERVICE_KEY not set — trusted records disabled, falling back to player-token writes");
+}
 const tokenCache = new Map();
 // Token-cache hygiene (audit T19): entries already expire after 5 minutes
 // (the freshness window validateToken honours), but expired entries used
@@ -152,33 +162,93 @@ function attachAuth(room, idx, m) {
     });
   }
 }
+// Trusted competitive stats (server v16): one row per player in
+// public.ranked_stats, maintained ONLY by the server with the service key
+// — the leaderboard reads this table, never client-written fields. The
+// table is created by the owner in the Supabase dashboard; until it exists
+// this function degrades gracefully (a failed read/write is logged and the
+// match row is never lost because of it).
+async function updateRankedStats(userId, result) {
+  if (!TRUSTED_RECORDS) return;
+  try {
+    const headers = { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY };
+    const url = SB_URL + "/rest/v1/ranked_stats?user_id=eq." + encodeURIComponent(userId)
+      + "&select=user_id,played,wins,losses,ties";
+    let cur = { played: 0, wins: 0, losses: 0, ties: 0 };
+    const r = await fetch(url, { headers });
+    if (!r.ok) {
+      console.error("ranked_stats read failed for " + userId + " (HTTP " + r.status + ") — stats skipped, match row unaffected");
+      return;
+    }
+    const rows = await r.json();
+    if (Array.isArray(rows) && rows[0]) {
+      cur = {
+        played: rows[0].played | 0, wins: rows[0].wins | 0,
+        losses: rows[0].losses | 0, ties: rows[0].ties | 0,
+      };
+    }
+    const next = {
+      user_id: userId, played: cur.played + 1,
+      wins: cur.wins + (result === "win" ? 1 : 0),
+      losses: cur.losses + (result === "loss" ? 1 : 0),
+      ties: cur.ties + (result === "tie" ? 1 : 0),
+      updated_at: new Date().toISOString(),
+    };
+    const w = await fetch(SB_URL + "/rest/v1/ranked_stats?on_conflict=user_id", {
+      method: "POST",
+      headers: Object.assign({}, headers, {
+        "Content-Type": "application/json", Prefer: "resolution=merge-duplicates",
+      }),
+      body: JSON.stringify(next),
+    });
+    if (!w.ok) console.error("ranked_stats write failed for " + userId + " (HTTP " + w.status + ") — stats skipped, match row unaffected");
+  } catch (e) {
+    console.error("ranked_stats error for " + userId + ":", e && e.message ? e.message : e);
+  }
+}
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat) {
   try {
     const s = room.seats[seatIdx];
-    if (!s || !s.userId || !s.authToken) return;
+    if (!s || !s.userId) return;
+    // With trusted records the server writes with the service key, so the
+    // player's own (possibly stale) token is no longer needed; without it
+    // the old player-token path still needs the token.
+    if (!TRUSTED_RECORDS && !s.authToken) return;
   const players = totals.map((score, i) => ({
     name: room.seats[i] ? room.seats[i].name : "لاعب",
     score,
     avatar: room.seats[i] ? room.seats[i].avatar || null : null,
   }));
+  const result = winnerSeat === -2 ? "tie" : seatIdx === winnerSeat ? "win" : "loss";
   const body = {
     user_id: s.userId, players, my_score: totals[seatIdx],
     // winnerSeat === -2 is the engine's tie: nobody won, so winner_name
     // stays null and EVERY seat records a "tie" (audit T6) — a drawn
     // match used to be written as a loss for both players.
     winner_name: winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null,
-    result: winnerSeat === -2 ? "tie" : seatIdx === winnerSeat ? "win" : "loss", mode: "online",
+    result, mode: "online",
   };
+  // Trusted write headers: the service key replaces the player token
+  // entirely (audit T3/F2). Fallback keeps today's player-token headers.
+  const writeHeaders = TRUSTED_RECORDS
+    ? { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY }
+    : { apikey: SB_ANON, Authorization: "Bearer " + s.authToken };
   // Check the response and retry once (audit T7): a failed write used to
   // vanish silently — no log, no retry, a win missing from history.
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const r = await fetch(SB_URL + "/rest/v1/matches", {
         method: "POST",
-        headers: { apikey: SB_ANON, Authorization: "Bearer " + s.authToken, "Content-Type": "application/json" },
+        headers: Object.assign({}, writeHeaders, { "Content-Type": "application/json" }),
         body: JSON.stringify(body),
       });
-      if (r.ok) return;
+      if (r.ok) {
+        // The match row is safely written; now the trusted stats update.
+        // A ranked_stats failure must never lose the match row, so it is
+        // fire-and-forget inside its own try/catch.
+        await updateRankedStats(s.userId, result);
+        return;
+      }
       console.error("match record failed for seat " + seatIdx + " (HTTP " + r.status + ", attempt " + attempt + ")");
     } catch (e) {
       console.error("match record error for seat " + seatIdx + " (attempt " + attempt + "):", e && e.message ? e.message : e);
@@ -788,4 +858,9 @@ setInterval(() => {
   });
 }, 30000).unref?.();
 
-server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
+// Only listen when run directly (node server.js). Test suites require
+// this module to drive recordMatchForSeat against a stubbed Supabase.
+if (require.main === module) {
+  server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
+}
+module.exports = { recordMatchForSeat };
