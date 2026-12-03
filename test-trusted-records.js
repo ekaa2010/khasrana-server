@@ -241,6 +241,40 @@ function fakeRoom() {
   rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
   check("rescue: NO record attempted for the invalid-token seat", rec.length === 0, "calls=" + rec.length);
 
+  // --- 8. Server v25: rematch needs every connected human's consent ---
+  // Rashed's call after the v93 retest flagged the one-sided rematch.
+  // The state machine is driven here against stub rooms with a spy
+  // starter: bots and disconnected seats never vote.
+  function rematchRoom(seatDefs) {
+    return { code: "TEST", phase: "matchOver", target: 100, rematch: null, rematchTimer: null,
+      seats: seatDefs.map((d) => Object.assign({ name: "P", bot: false, connected: true, ws: null, token: "t", memberId: "m" }, d)) };
+  }
+  let starts = 0; const startSpy = () => { starts++; };
+  const rr = rematchRoom([{ name: "A" }, { name: "B" }]);
+  check("rematch: needed = both connected humans", JSON.stringify(srv.rematchNeeded(rr)) === "[0,1]", JSON.stringify(srv.rematchNeeded(rr)));
+  let out = srv.rematchAsk(rr, 0, startSpy);
+  check("rematch: the first ask pends, nothing starts", out === "pending" && !!rr.rematch && starts === 0, "out=" + out);
+  out = srv.rematchAnswer(rr, 1, true, startSpy);
+  check("rematch: the second consent starts the match", out === "started" && starts === 1 && rr.rematch === null, "out=" + out + " starts=" + starts);
+  starts = 0;
+  out = srv.rematchAsk(rr, 0, startSpy);
+  out = srv.rematchAnswer(rr, 1, false, startSpy);
+  check("rematch: a decline cancels the ask", out === "declined" && rr.rematch === null && starts === 0, "out=" + out);
+  const rr2 = rematchRoom([{ name: "A" }, { name: "B", connected: false }]);
+  out = srv.rematchAsk(rr2, 0, startSpy);
+  check("rematch: a disconnected seat is not needed — ask starts at once", out === "started" && starts === 1, "out=" + out);
+  starts = 0;
+  const rr3 = rematchRoom([{ name: "A" }, { name: "Bot", bot: true }]);
+  out = srv.rematchAsk(rr3, 0, startSpy);
+  check("rematch: a bot seat never votes — ask starts at once", out === "started" && starts === 1, "out=" + out);
+  starts = 0;
+  const rr4 = rematchRoom([{ name: "A" }, { name: "B" }, { name: "C" }]);
+  out = srv.rematchAsk(rr4, 0, startSpy);
+  out = srv.rematchAnswer(rr4, 1, true, startSpy);
+  check("rematch: 3-player room still pends at 2 of 3", out === "pending" && starts === 0, "out=" + out);
+  out = srv.rematchAnswer(rr4, 2, true, startSpy);
+  check("rematch: 3 of 3 starts", out === "started" && starts === 1, "out=" + out);
+
   stub.close();
   console.log("\n" + passed + " passed, " + failed + " failed");
   process.exit(failed ? 1 : 0);

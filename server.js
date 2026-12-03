@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 24;
+const SERVER_VERSION = 25;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -88,6 +88,9 @@ function publicState(room, viewerSeat) {
     // Server v19: the finished match's idempotency key, so clients can
     // dedupe their local history/stats by it. Null until the match ends.
     matchKey: room.matchKey || null,
+    // Server v25: a pending rematch ask at matchOver — who asked, who has
+    // accepted so far, and which seats still have to consent.
+    rematch: room.rematch ? { by: room.rematch.by, accepted: Array.from(room.rematch.accepted), needed: rematchNeeded(room) } : null,
     seats: room.seats.map((s) => ({ name: s.name, connected: s.connected, avatar: s.avatar || null, uid: s.userId || null, photoUrl: s.photoUrl || null })),
   };
   if (!S) return base;
@@ -933,6 +936,8 @@ function broadcastLobby(room) {
 function seatOf(room, ws) { return room.seats.findIndex((s) => s.ws === ws); }
 
 function startMatch(room) {
+  if (room.rematchTimer) { clearTimeout(room.rematchTimer); room.rematchTimer = null; }
+  room.rematch = null;
   room.state = engine.newMatch(room.seats.map((s) => s.name), room.target);
   room.recorded = false;
   room.matchKey = null;
@@ -942,6 +947,54 @@ function startMatch(room) {
   room.phase = "playing";
   syncTurn(room);
   broadcast(room);
+}
+
+// ---- Rematch consent (server v25) ----
+// Rashed's call (2026-12-03, after the v93 retest flagged the one-sided
+// rematch): a new match at matchOver starts only when EVERY connected
+// human player consents. The first «ماتش جديد» press is an ask; the other
+// seats answer; bots and disconnected seats never vote (a disconnected
+// human rejoins into the new match through seat recovery). An ask that
+// is not completed within REMATCH_TIMEOUT_MS lapses. The state machine
+// is deliberately free of socket code (the starter is injectable) so the
+// suites can drive it against stub rooms.
+const REMATCH_TIMEOUT_MS = 30000;
+function rematchNeeded(room) {
+  const out = [];
+  room.seats.forEach((s, i) => { if (s && s.name && !s.bot && s.connected) out.push(i); });
+  return out;
+}
+function rematchMaybeStart(room, startFn) {
+  if (!room.rematch) return false;
+  const needed = rematchNeeded(room);
+  if (needed.length && needed.every((i) => room.rematch.accepted.has(i))) {
+    room.rematch = null;
+    (startFn || startMatch)(room);
+    return true;
+  }
+  return false;
+}
+function rematchAsk(room, seat, startFn) {
+  if (room.phase !== "matchOver" || room.rematch) return "none";
+  room.rematch = { by: seat, accepted: new Set([seat]) };
+  return rematchMaybeStart(room, startFn) ? "started" : "pending";
+}
+function rematchAnswer(room, seat, ok, startFn) {
+  if (room.phase !== "matchOver" || !room.rematch) return "none";
+  if (!ok) { room.rematch = null; return "declined"; }
+  room.rematch.accepted.add(seat);
+  return rematchMaybeStart(room, startFn) ? "started" : "pending";
+}
+function clearRematchTimer(room) {
+  if (room.rematchTimer) { clearTimeout(room.rematchTimer); room.rematchTimer = null; }
+}
+function armRematchTimer(room) {
+  clearRematchTimer(room);
+  room.rematchTimer = setTimeout(() => {
+    room.rematchTimer = null;
+    if (room.rematch) { room.rematch = null; broadcast(room); }
+  }, REMATCH_TIMEOUT_MS);
+  room.rematchTimer.unref?.();
 }
 
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
@@ -1336,7 +1389,7 @@ wss.on("connection", (ws, req) => {
         turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
         seats: Array.from({ length: size }, () => ({ name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
-        state: null, summary: null, matchKey: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
+        state: null, summary: null, matchKey: null, rematch: null, rematchTimer: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
       };
       room.seats[0] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, 0, m);
@@ -1527,13 +1580,42 @@ wss.on("connection", (ws, req) => {
 
     if (m.t === "newMatch") {
       if (room.phase !== "matchOver") return;
+      // Server v25: a rematch needs EVERY connected human player's
+      // consent (rashed's call, 2026-12-03). The first press is an ASK;
+      // the match starts only when all needed seats have accepted. A
+      // press from another seat while an ask is pending counts as that
+      // seat's accept — older clients have no accept button, so their
+      // press IS their consent.
+      if (room.rematch) {
+        if (room.rematch.by === seat) return; // the asker pressing again changes nothing
+        if (rematchAnswer(room, seat, true) === "started") clearRematchTimer(room);
+        else broadcast(room);
+        return;
+      }
       // Readiness gate (server v21): same rule as the lobby start — a
       // rematch is a new match, and its results must be recordable.
       if (matchStartBlocked()) {
         console.log("[records] rematch refused in room " + room.code + " — records degraded (STEP 5 missing)");
         return err(RECORDS_GATE_MESSAGE, "records-down");
       }
-      startMatch(room);
+      if (rematchAsk(room, seat) === "pending") { armRematchTimer(room); broadcast(room); }
+      // "started": startMatch already broadcast the new match state.
+      return;
+    }
+
+    if (m.t === "rematchAnswer") {
+      if (room.phase !== "matchOver" || !room.rematch) return;
+      const out = rematchAnswer(room, seat, !!m.ok);
+      if (out === "declined") {
+        clearRematchTimer(room);
+        const dname = room.seats[seat] ? room.seats[seat].name : null;
+        room.seats.forEach((s) => { if (s.ws) send(s.ws, { t: "rematchDeclined", by: seat, name: dname }); });
+        broadcast(room);
+      } else if (out === "started") {
+        clearRematchTimer(room);
+      } else if (out === "pending") {
+        broadcast(room);
+      }
       return;
     }
 
@@ -1562,6 +1644,9 @@ wss.on("connection", (ws, req) => {
         // restores it. (A stale socket closing after a rejoin finds
         // seatOf() === -1 above, so it can never clobber the new socket.)
         markDisconnected(myRoom, seat);
+        // Server v25: a disconnect can complete a pending rematch's
+        // consent set (the departed seat no longer votes).
+        if (myRoom.rematch) rematchMaybeStart(myRoom);
         if (myRoom.phase === "lobby") broadcastLobby(myRoom); else broadcast(myRoom);
         maybeBotTurn(myRoom); // if it is the away seat's turn, keep the match moving
         scheduleCleanup(myRoom);
@@ -1583,6 +1668,7 @@ function handleLeave(room, seat, ws) {
     // Leaving mid-match keeps the seat reserved for the grace period,
     // exactly like a dropped socket: the token can still bring them back.
     markDisconnected(room, seat);
+    if (room.rematch) rematchMaybeStart(room); // v25: departure can complete a pending rematch
     fixHostAfterDeparture(room, seat);
     broadcast(room);
     maybeBotTurn(room);
@@ -1613,6 +1699,8 @@ if (require.main === module) {
 }
 module.exports = {
   recordMatchForSeat, publicState, SERVER_VERSION,
+  // Server v25 test hooks: the rematch-consent state machine.
+  rematchAsk, rematchAnswer, rematchNeeded, rematchMaybeStart,
   // Server v20 test/observability hooks: the records state for /health
   // assertions, the pending-queue depth, one manual lifecycle-sweep
   // pass, and the live maps the sweep maintains.
