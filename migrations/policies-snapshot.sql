@@ -99,3 +99,13 @@
 -- everything through the idempotent record_match (STEP 5), deleting
 -- each mirror row only after confirmed delivery. No other policy
 -- changes. Full DDL: migrations/pending-records-mirror.sql.
+
+-- Server v22 (2026-12-03) — durability ordering, NO schema or policy
+-- changes: records now enter the pending queue (file outbox + this
+-- mirror) BEFORE their first record_match attempt; the mirror upsert
+-- is retried until it lands; boot recovery retries failed reads with
+-- backoff and paginates through the whole pending_records table;
+-- HTTP 408/429 from record_match are retryable (Retry-After honoured);
+-- a definitively rejected record (other 4xx) is moved to the server's
+-- dead-letter file with its mirror row kept. The table, its RLS state
+-- and the service-role-only access above are unchanged.
