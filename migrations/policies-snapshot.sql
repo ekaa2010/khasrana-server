@@ -76,3 +76,17 @@
 -- apply_ranked_result(uuid, text, text) is the idempotent 3-arg version,
 -- the 2-arg version delegates with a NULL key. Full DDL:
 -- migrations/trusted-records-idempotent.sql.
+
+-- STEP 5 (2026-12-03, server v20) — ONE atomic record operation:
+-- function record_match(match_key, user_id, result, players, my_score,
+-- winner_name, mode) performs the ranked_applied ledger insert, the
+-- matches row insert and the ranked_stats increment in a single
+-- transaction, returning 'recorded' or 'duplicate'. The server now
+-- writes online results ONLY through this function (retries with the
+-- same match key are safe no-ops; a 404 means the migration is missing
+-- and the server reports records:DEGRADED on /health instead of falling
+-- back to older write paths). No RLS policy changes: ranked_applied and
+-- ranked_stats remain service-role-write only, matches keeps its
+-- existing policies (the server's rows arrive via the function's
+-- security-definer context). Full DDL:
+-- migrations/record-match-atomic.sql.
