@@ -28,9 +28,12 @@ npm test           # engine tests + the WebSocket suites (spawns a local server)
   timer with auto-play, Supabase match recording (one atomic
   `record_match` call per seat — STEP 5 — with idempotent retries and a
   durable pending queue: local file outbox plus a `pending_records`
-  mirror in Supabase — STEP 6 — so undelivered records survive restarts
-  and redeploys; new matches refuse to start while recording is known
-  to be down), a unified lifecycle sweep for rooms/caches, and
+  mirror in Supabase — STEP 6. Records enter the queue BEFORE their
+  first delivery attempt, the mirror is re-synced until it holds every
+  queued record, and boot recovery retries itself and reads the mirror
+  back in full, so undelivered records survive restarts and redeploys;
+  new matches refuse to start while recording is known to be down), a
+  unified lifecycle sweep for rooms/caches, and
   WebSocket hardening (origin policy, payload cap, per-socket and global
   room caps, per-connection message-rate ceiling, failed-join throttle).
 

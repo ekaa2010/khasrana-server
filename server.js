@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 21;
+const SERVER_VERSION = 22;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -283,6 +283,18 @@ async function updateRankedStatsLegacy(userId, result, headers) {
 // (file outbox + pending_records mirror, STEP 6), removes every silent
 // drop, and gates new match starts while record_match is missing — see
 // the queue implementation below.
+// Server v22 (retest v91 V91-01..05) closes the remaining
+// durability-ordering gaps with one theme — durable-first, continuous
+// sync: a record is written into the durable queue BEFORE its first
+// delivery attempt (a process kill during the retry backoff can no
+// longer lose it, V91-01); HTTP 408/429 are retryable and honour
+// Retry-After (V91-02); the mirror upsert is retried by the flusher
+// until it lands (V91-03); mirror recovery at boot retries with
+// backoff until the read succeeds and reads ALL pages, adopting the
+// provider's page size when it caps below the requested limit
+// (V91-04/05); and a definitive 4xx rejection moves the record to the
+// dead-letter file (mirror row kept) instead of leaving it queued
+// forever or dropping it silently.
 // Retest v89 (V89-01/03/04/05): the v19 flow wrote the match row and the
 // ranked increment as two separate REST calls, so a lost response or a
 // transient 5xx between them could leave a row without its count (or the
@@ -310,6 +322,25 @@ const RECORDS_REPROBE_MS = (() => {
   const v = parseInt(process.env.KHASRANA_RECORDS_REPROBE_MS || "", 10);
   return Number.isInteger(v) && v > 0 ? v : 60 * 1000;
 })();
+// Server v22: the first delay before a failed mirror-recovery read is
+// retried; the delay doubles per failure up to a 5-minute cap and the
+// retries never give up, so a provider outage at boot self-heals
+// without a restart (V91-04).
+const RECORDS_RECOVERY_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_RECOVERY_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 15 * 1000;
+})();
+// Server v22: a provider's Retry-After is honoured, but never beyond
+// this cap, so a broken or hostile Retry-After cannot park a record
+// (or a seat's recording) for hours (V91-02).
+const RECORDS_RETRY_AFTER_CAP_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_RETRY_AFTER_CAP_MS || "", 10);
+  return Number.isInteger(v) && v >= 0 ? v : 60 * 1000;
+})();
+// Mirror recovery page size (V91-05): pages of this many rows are
+// requested until a short page ends the table; if the provider caps a
+// page below this, the observed size is adopted instead.
+const MIRROR_PAGE_SIZE = 1000;
 const RECORD_MAX_ATTEMPTS = 5;
 // True while record_match is known to be missing (the boot probe or a
 // call returned 404). Surfaced on /health; cleared by the first
@@ -326,26 +357,52 @@ const RECORD_MAX_ATTEMPTS = 5;
 // undeliverable for over RECORDS_DEADLETTER_MS (7 days) moves to the
 // dead-letter file, with a loud ERROR log — it is never deleted from
 // existence, and its mirror row is kept.
+// Server v22 (retest v91 V91-01/02): the queue is now entered BEFORE
+// the first delivery attempt, not after the attempts fail — delivery
+// runs FROM the queue and a confirmed success is what removes the
+// entry. And a record the provider definitively rejects (a non-408/429
+// 4xx) no longer waits out the 7 days in the queue: it moves to the
+// dead-letter file immediately, loudly, mirror row kept — the same
+// never-silent, never-deleted treatment, just without the wait.
 const OUTBOX_PATH = process.env.KHASRANA_OUTBOX_PATH || path.join(__dirname, "data", "pending-records.jsonl");
 const DEADLETTER_PATH = process.env.KHASRANA_DEADLETTER_PATH || path.join(__dirname, "data", "dead-letter.jsonl");
 let recordsDegraded = false;
-const pendingRecords = new Map(); // "match_key|user_id" -> {rec, firstFailedAt}
+const pendingRecords = new Map(); // "match_key|user_id" -> {rec, firstFailedAt, mirrored}
 
 function recordsMigrationError(what) {
   console.error("ERROR [records] " + what + " — run migrations/record-match-atomic.sql (STEP 5) in the Supabase SQL Editor");
 }
 
-// One record_match attempt. Outcomes:
+// The provider's Retry-After hint, in milliseconds (0 when absent or
+// unparseable). Both forms are supported: a delay in seconds and an
+// HTTP-date.
+function parseRetryAfterMs(r) {
+  try {
+    const v = r.headers && typeof r.headers.get === "function" ? r.headers.get("retry-after") : null;
+    if (!v) return 0;
+    const secs = Number(v);
+    if (Number.isFinite(secs)) return Math.max(0, Math.round(secs * 1000));
+    const t = Date.parse(v);
+    if (!Number.isNaN(t)) return Math.max(0, t - Date.now());
+  } catch { /* a broken header is no hint at all */ }
+  return 0;
+}
+
+// One record_match attempt. Returns { outcome, retryAfterMs } with
+// outcome one of:
 //   "ok"      — recorded OR duplicate; either way the record is durably
 //               in and the count applied exactly once.
 //   "missing" — HTTP 404: the function does not exist. Never retried and
 //               NEVER falls back to the old two-step or read-modify-write
 //               writes (that fallback is exactly what raced, V89-03).
 //   "fatal"   — other 4xx: the request itself is rejected; retrying
-//               cannot help.
-//   "retry"   — network error or 5xx: the call may or may not have
-//               committed; retrying with the same key is safe because
-//               the function is idempotent per (match_key, user_id).
+//               cannot help. (Server v22: the caller dead-letters the
+//               record loudly instead of dropping it, V91-02.)
+//   "retry"   — network error, 5xx, or (server v22, V91-02) HTTP 408 /
+//               429: transient; the call may or may not have committed,
+//               and retrying with the same key is safe because the
+//               function is idempotent per (match_key, user_id). For
+//               408/429 the provider's Retry-After rides along.
 async function callRecordMatchOnce(rec) {
   let r;
   try {
@@ -358,35 +415,47 @@ async function callRecordMatchOnce(rec) {
       }),
     });
   } catch (e) {
-    return "retry";
+    return { outcome: "retry", retryAfterMs: 0 };
   }
   if (r.ok) {
     if (recordsDegraded) {
       recordsDegraded = false;
       console.log("[records] record_match reachable again — records state ok");
     }
-    return "ok";
+    return { outcome: "ok", retryAfterMs: 0 };
   }
   if (r.status === 404) {
     if (!recordsDegraded) {
       recordsDegraded = true;
       recordsMigrationError("record_match function is missing (HTTP 404) — match records are NOT being written");
     }
-    return "missing";
+    return { outcome: "missing", retryAfterMs: 0 };
   }
-  if (r.status >= 500) return "retry";
+  if (r.status === 408 || r.status === 429) {
+    const retryAfterMs = parseRetryAfterMs(r);
+    console.warn("[records] record_match answered HTTP " + r.status + " for " + rec.userId + (retryAfterMs ? " (Retry-After " + retryAfterMs + "ms)" : "") + " — transient, will retry");
+    return { outcome: "retry", retryAfterMs };
+  }
+  if (r.status >= 500) return { outcome: "retry", retryAfterMs: 0 };
   console.error("[records] record_match rejected for " + rec.userId + " (HTTP " + r.status + ") — not retryable");
-  return "fatal";
+  return { outcome: "fatal", retryAfterMs: 0 };
 }
 
 // Up to maxAttempts tries with exponential backoff; only "retry"
-// outcomes consume another attempt. Returns the final outcome.
+// outcomes consume another attempt. A provider-supplied Retry-After
+// raises (never lowers) the wait, capped at
+// RECORDS_RETRY_AFTER_CAP_MS. Returns the final outcome.
 async function attemptRecordMatch(rec, maxAttempts) {
   let outcome = "retry";
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    outcome = await callRecordMatchOnce(rec);
+    const res = await callRecordMatchOnce(rec);
+    outcome = res.outcome;
     if (outcome !== "retry") return outcome;
-    if (attempt < maxAttempts) await new Promise((res) => setTimeout(res, RECORDS_BACKOFF_MS * Math.pow(2, attempt - 1)));
+    if (attempt < maxAttempts) {
+      const backoff = RECORDS_BACKOFF_MS * Math.pow(2, attempt - 1);
+      const wait = Math.max(backoff, Math.min(res.retryAfterMs || 0, RECORDS_RETRY_AFTER_CAP_MS));
+      await new Promise((res2) => setTimeout(res2, wait));
+    }
   }
   return outcome;
 }
@@ -400,6 +469,12 @@ async function attemptRecordMatch(rec, maxAttempts) {
 // full redeploy that wipes the local disk: boot recovery merges it back
 // into the queue. Delivery is always through the idempotent
 // record_match, so an entry recovered twice is still delivered once.
+// Server v22: entries are created BEFORE the first delivery attempt
+// (see recordMatchForSeat), each entry tracks whether the mirror holds
+// it (entry.mirrored — in memory only; an entry loaded from the file is
+// assumed unmirrored until a successful upsert or a mirror read proves
+// otherwise), and the flusher keeps re-mirroring unmirrored entries
+// until the upsert lands.
 function outboxAppend(entry) {
   fs.mkdirSync(path.dirname(OUTBOX_PATH), { recursive: true });
   const fd = fs.openSync(OUTBOX_PATH, "a");
@@ -437,7 +512,10 @@ function loadOutboxFromDisk() {
       if (!obj || !obj.rec || !obj.rec.matchKey || !obj.rec.userId) continue;
       const key = obj.rec.matchKey + "|" + obj.rec.userId;
       if (!pendingRecords.has(key)) {
-        pendingRecords.set(key, { rec: obj.rec, firstFailedAt: obj.firstFailedAt || Date.now() });
+        // Mirror state is not persisted: a file-loaded entry counts as
+        // unmirrored until the flusher's upsert lands or a mirror read
+        // proves the row is already there (V91-03).
+        pendingRecords.set(key, { rec: obj.rec, firstFailedAt: obj.firstFailedAt || Date.now(), mirrored: false });
       }
     } catch { console.warn("[records] skipped a malformed line in the file outbox"); }
   }
@@ -447,15 +525,18 @@ function serviceHeaders(extra) {
   return Object.assign({ apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY }, extra || {});
 }
 // Mirror writes are best-effort: a failure here never blocks the file
-// layer or a delivery attempt.
+// layer or a delivery attempt. Server v22: the caller learns whether
+// the upsert landed (true only on an ok HTTP response) so the entry's
+// mirrored flag — and the flusher's standing re-mirror — can trust it.
 async function mirrorUpsert(rec) {
   try {
-    await fetch(SB_URL + "/rest/v1/pending_records?on_conflict=match_key,user_id", {
+    const r = await fetch(SB_URL + "/rest/v1/pending_records?on_conflict=match_key,user_id", {
       method: "POST",
       headers: serviceHeaders({ "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates" }),
       body: JSON.stringify({ match_key: rec.matchKey, user_id: rec.userId, payload: rec }),
     });
-  } catch { /* mirror is a second layer; the file outbox already holds the record */ }
+    return r.ok;
+  } catch { return false; /* mirror is a second layer; the file outbox already holds the record */ }
 }
 async function mirrorDelete(rec) {
   try {
@@ -465,45 +546,92 @@ async function mirrorDelete(rec) {
     });
   } catch { /* a stale mirror row is re-delivered idempotently on the next boot, never double-counted */ }
 }
-// Boot recovery, mirror layer: fetch every mirrored pending record and
-// merge it into the queue (deduped against the file layer by
-// match_key|user_id). Merged entries are also written into the file
-// outbox so both layers hold them from then on.
+// Mirror recovery retry state (server v22, V91-04): a failed recovery
+// read schedules its own retry with a doubling delay, independent of
+// the record_match re-probe, and the retries never give up — a
+// provider outage at boot heals itself once the provider returns, no
+// restart needed. A fully successful read resets the delay.
+let mirrorRecoveryTimer = null;
+let mirrorRecoveryDelayMs = RECORDS_RECOVERY_MS;
+function scheduleMirrorRecovery() {
+  if (!TRUSTED_RECORDS || mirrorRecoveryTimer) return;
+  const delay = mirrorRecoveryDelayMs;
+  mirrorRecoveryDelayMs = Math.min(mirrorRecoveryDelayMs * 2, 5 * 60 * 1000);
+  mirrorRecoveryTimer = setTimeout(async () => {
+    mirrorRecoveryTimer = null;
+    try { await recoverPendingRecords(); } catch { scheduleMirrorRecovery(); }
+  }, delay);
+  mirrorRecoveryTimer.unref?.();
+}
+
+// Mirror recovery: fetch every mirrored pending record and merge it
+// into the queue (deduped against the file layer by match_key|user_id).
+// Merged entries are also written into the file outbox so both layers
+// hold them from then on, and they count as mirrored (the read itself
+// proves it) — as does any already-queued entry the read sees.
+// Server v22 (V91-05): the read is PAGINATED — pages are requested
+// until a short page ends the table; if the provider caps a page below
+// MIRROR_PAGE_SIZE, the observed size is adopted and paging continues
+// at that size, so a capped provider cannot silently truncate a large
+// backlog. A failed read (any page) schedules a retry via
+// scheduleMirrorRecovery and returns whatever was merged so far.
 async function recoverPendingRecords() {
   if (!TRUSTED_RECORDS) return 0;
-  let rows;
-  try {
-    const r = await fetch(SB_URL + "/rest/v1/pending_records?select=match_key,user_id,payload,created_at", { headers: serviceHeaders() });
-    if (!r.ok) {
-      console.warn("[records] pending_records mirror unreadable at boot (HTTP " + r.status + ") — relying on the file outbox");
-      return 0;
-    }
-    rows = await r.json();
-  } catch (e) {
-    console.warn("[records] pending_records mirror unreachable at boot (" + (e && e.message ? e.message : e) + ") — relying on the file outbox");
-    return 0;
-  }
   let merged = 0;
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const rec = row && row.payload;
-    if (!rec || !rec.matchKey || !rec.userId) continue;
-    const key = rec.matchKey + "|" + rec.userId;
-    if (pendingRecords.has(key)) continue;
-    const entry = { rec, firstFailedAt: Date.parse(row.created_at) || Date.now() };
-    try { outboxAppend(entry); } catch (e) { console.error("[records] file outbox append failed during mirror recovery (" + (e && e.message ? e.message : e) + ") — record held in memory and in the mirror"); }
-    pendingRecords.set(key, entry);
-    merged++;
+  let offset = 0;
+  let pageSize = MIRROR_PAGE_SIZE;
+  for (;;) {
+    let rows;
+    try {
+      const r = await fetch(SB_URL + "/rest/v1/pending_records?select=match_key,user_id,payload,created_at&order=match_key.asc,user_id.asc&limit=" + pageSize + "&offset=" + offset, { headers: serviceHeaders() });
+      if (!r.ok) {
+        console.warn("[records] pending_records mirror unreadable (HTTP " + r.status + ") — relying on the file outbox; recovery will retry");
+        scheduleMirrorRecovery();
+        return merged;
+      }
+      rows = await r.json();
+    } catch (e) {
+      console.warn("[records] pending_records mirror unreachable (" + (e && e.message ? e.message : e) + ") — relying on the file outbox; recovery will retry");
+      scheduleMirrorRecovery();
+      return merged;
+    }
+    const page = Array.isArray(rows) ? rows : [];
+    for (const row of page) {
+      const rec = row && row.payload;
+      if (!rec || !rec.matchKey || !rec.userId) continue;
+      const key = rec.matchKey + "|" + rec.userId;
+      const existing = pendingRecords.get(key);
+      if (existing) { existing.mirrored = true; continue; } // the read proves the mirror holds it
+      const entry = { rec, firstFailedAt: Date.parse(row.created_at) || Date.now(), mirrored: true };
+      try { outboxAppend(entry); } catch (e) { console.error("[records] file outbox append failed during mirror recovery (" + (e && e.message ? e.message : e) + ") — record held in memory and in the mirror"); }
+      pendingRecords.set(key, entry);
+      merged++;
+    }
+    if (page.length === 0) break;
+    if (page.length < pageSize) {
+      if (offset === 0) {
+        // The provider capped the page below the requested size:
+        // adopt the observed size and keep paging at it — stopping
+        // here would truncate the backlog at one capped page.
+        pageSize = page.length;
+        offset += page.length;
+        continue;
+      }
+      break; // a short page at the adopted size is the end of the table
+    }
+    offset += page.length;
   }
+  mirrorRecoveryDelayMs = RECORDS_RECOVERY_MS;
   if (merged) console.log("[records] recovered " + merged + " pending record(s) from the pending_records mirror");
   return merged;
 }
-function deadLetterAppend(entry) {
+function deadLetterAppend(entry, reason) {
   const rec = entry.rec;
   try {
     fs.mkdirSync(path.dirname(DEADLETTER_PATH), { recursive: true });
     const fd = fs.openSync(DEADLETTER_PATH, "a");
     try {
-      fs.writeSync(fd, JSON.stringify({ rec, firstFailedAt: entry.firstFailedAt, deadLetteredAt: Date.now() }) + "\n");
+      fs.writeSync(fd, JSON.stringify({ rec, firstFailedAt: entry.firstFailedAt, deadLetteredAt: Date.now(), reason: reason || "undeliverable" }) + "\n");
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
   } catch (e) {
@@ -512,46 +640,84 @@ function deadLetterAppend(entry) {
   }
   // The mirror row (if any) is deliberately KEPT, so even this record
   // can still be recovered by a future boot once the provider is fixed.
-  console.error("ERROR [records] pending record DEAD-LETTERED (match_key " + rec.matchKey + ", user " + rec.userId + ") — undeliverable for over " + Math.round(RECORDS_DEADLETTER_MS / 86400000) + " days; moved to " + DEADLETTER_PATH + " for manual reconciliation (mirror row kept, nothing deleted)");
+  console.error("ERROR [records] pending record DEAD-LETTERED (match_key " + rec.matchKey + ", user " + rec.userId + ") — " + (reason || ("undeliverable for over " + Math.round(RECORDS_DEADLETTER_MS / 86400000) + " days")) + "; moved to " + DEADLETTER_PATH + " for manual reconciliation (mirror row kept, nothing deleted)");
   return true;
 }
 
-function enqueuePendingRecord(rec) {
+// Queue exits (server v22). An entry can be touched concurrently — it
+// sits in the queue from BEFORE its first delivery attempt, so the
+// immediate attempt loop and the flusher may both reach an exit for it.
+// The identity check makes the exit single-winner: whoever finds the
+// entry still queued under its key owns the exit; the loser no-ops.
+// record_match idempotency makes the overlapping attempts themselves
+// safe; these guards keep the bookkeeping (file rewrite, mirror
+// delete, dead-letter append) from running twice.
+function removePendingRecord(key, entry) {
+  if (pendingRecords.get(key) !== entry) return false;
+  pendingRecords.delete(key);
+  outboxRewriteQuiet();
+  mirrorDelete(entry.rec);
+  return true;
+}
+function deadLetterEntry(key, entry, reason) {
+  if (pendingRecords.get(key) !== entry) return false;
+  if (!deadLetterAppend(entry, reason)) return false; // write failed: stays queued
+  pendingRecords.delete(key);
+  outboxRewriteQuiet();
+  return true;
+}
+
+// Enters a record into the durable queue and returns its entry.
+// Server v22: this now runs BEFORE the first delivery attempt (the
+// caller delivers from the queue), and the mirror attempt is awaited
+// so the entry's mirrored flag is settled by the time delivery starts
+// — a failed upsert is not forgotten, the flusher keeps retrying it
+// (V91-03).
+async function enqueuePendingRecord(rec) {
   const key = rec.matchKey + "|" + rec.userId;
-  if (pendingRecords.has(key)) return;
-  const entry = { rec, firstFailedAt: Date.now() };
+  const existing = pendingRecords.get(key);
+  if (existing) return existing;
+  const entry = { rec, firstFailedAt: Date.now(), mirrored: false };
   // Durable BEFORE queued: the fsync'd file append comes first; only
   // then does the record count as queued (a crash between the two loses
   // nothing — the file is the record).
   try { outboxAppend(entry); }
   catch (e) { console.error("[records] file outbox append failed (" + (e && e.message ? e.message : e) + ") — record held in memory and mirrored only"); }
   pendingRecords.set(key, entry);
-  console.log("[records] record queued for retry (match_key " + rec.matchKey + ", user " + rec.userId + ") — pending queue depth: " + pendingRecords.size);
-  mirrorUpsert(rec);
+  console.log("[records] record queued (match_key " + rec.matchKey + ", user " + rec.userId + ") — pending queue depth: " + pendingRecords.size);
+  if (await mirrorUpsert(rec)) entry.mirrored = true;
+  return entry;
 }
 
 // Pending-queue flusher: keeps retrying queued records with the same
-// match keys until the provider recovers. NO outcome except a confirmed
-// delivery removes an entry before its time: a 404 (STEP 5 missing —
-// the function may appear later) and a definitive 4xx alike leave the
-// entry queued. Only an entry undeliverable past
-// RECORDS_DEADLETTER_MS (7 days) leaves the queue — into the
-// dead-letter file, loudly, never into oblivion.
+// match keys until the provider recovers. Exits from the queue:
+//   - a confirmed delivery ("ok") removes the entry (file rewrite +
+//     mirror delete);
+//   - a definitive rejection ("fatal", server v22) moves it to the
+//     dead-letter file immediately, loudly, mirror row kept;
+//   - an entry undeliverable past RECORDS_DEADLETTER_MS (7 days) is
+//     dead-lettered the same way.
+// A 404 (STEP 5 missing — the function may appear later) and transient
+// failures leave the entry queued. Nothing ever leaves silently.
+// Server v22 (V91-03): the flusher also owns the STANDING MIRROR SYNC —
+// any entry the mirror does not hold yet is re-upserted here, tick
+// after tick, until it lands, so a mirror failure at enqueue time
+// heals itself while the record waits for the RPC.
 setInterval(async () => {
   if (!pendingRecords.size) return;
   const now = Date.now();
   for (const [key, entry] of Array.from(pendingRecords)) {
-    const outcome = await callRecordMatchOnce(entry.rec);
+    if (pendingRecords.get(key) !== entry) continue; // an exit elsewhere already handled it
+    if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
+    const { outcome } = await callRecordMatchOnce(entry.rec);
     if (outcome === "ok") {
-      pendingRecords.delete(key);
-      outboxRewriteQuiet();
-      mirrorDelete(entry.rec);
-      console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
-    } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
-      if (deadLetterAppend(entry)) {
-        pendingRecords.delete(key);
-        outboxRewriteQuiet();
+      if (removePendingRecord(key, entry)) {
+        console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
       }
+    } else if (outcome === "fatal") {
+      deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
+    } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
+      deadLetterEntry(key, entry, null);
     }
   }
 }, RECORDS_FLUSH_MS).unref?.();
@@ -610,6 +776,8 @@ async function probeRecordMatch() {
 if (TRUSTED_RECORDS) {
   loadOutboxFromDisk();
   probeRecordMatch();
+  // Mirror recovery retries itself with backoff if the read fails
+  // (server v22, V91-04) — no second call site needed here.
   recoverPendingRecords();
   // While degraded, re-probe periodically so the readiness gate lifts
   // by itself once STEP 5 lands — no restart, no manual step.
@@ -650,16 +818,33 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
         userId: s.userId, result, players,
         myScore: totals[seatIdx], winnerName, mode: "online",
       };
+      // Server v22 (V91-01): DURABLE FIRST. The record enters the
+      // durable queue — file outbox append + fsync, then a mirror
+      // attempt — BEFORE any delivery attempt, so it never exists only
+      // in memory: a process kill at any later point, including during
+      // the retry backoff below, leaves it on disk (and, once mirrored,
+      // in the database) for the next boot to deliver. Delivery then
+      // runs from the queue: a confirmed success removes the entry, a
+      // definitive rejection dead-letters it, and a transient failure
+      // or a missing function simply leaves it queued for the flusher.
+      const key = rec.matchKey + "|" + rec.userId;
+      const entry = await enqueuePendingRecord(rec);
       const outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS);
-      if (outcome === "retry") {
+      if (outcome === "ok") {
+        removePendingRecord(key, entry);
+      } else if (outcome === "fatal") {
+        // The provider definitively rejected this record: it moves to
+        // the dead-letter file (loud ERROR, mirror row kept) instead of
+        // being dropped from memory or clogging the queue (V91-02).
+        console.error("[records] record_match definitively rejected the record for " + s.userId + " — moving it to the dead-letter file");
+        deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
+      } else if (outcome === "retry") {
         console.error("[records] record_match unreachable after " + RECORD_MAX_ATTEMPTS + " attempts for " + s.userId + " — record queued for retry");
-        enqueuePendingRecord(rec);
       } else if (outcome === "missing") {
         // STEP 5 missing: the record is NOT written and NOT dropped —
         // it queues durably until the function appears (V90-02), and
         // the readiness gate stops new matches from starting meanwhile.
         console.error("[records] record_match missing for " + s.userId + " — record queued durably until STEP 5 lands");
-        enqueuePendingRecord(rec);
       }
       return;
     }
@@ -965,6 +1150,7 @@ const server = http.createServer((req, res) => {
     // adds the trusted-records state (STEP 5): "records:ok" normally, or
     // the DEGRADED marker while record_match is known to be missing.
     // Server v21 appends the durable pending-queue depth ("pending:N").
+    // (Server v22 changes queue internals only; the format is unchanged.)
     res.end("Khasrana server OK v" + SERVER_VERSION + (TRUSTED_RECORDS
       ? (recordsDegraded ? " records:DEGRADED (STEP 5 migration missing)" : " records:ok") + " pending:" + pendingRecords.size
       : ""));
@@ -1413,7 +1599,9 @@ module.exports = {
   _internals: { rooms, tokenCache, joinFailures, pendingRecords },
   // Server v21 test hooks: the boot probe and the mirror recovery (so a
   // suite can re-run them on demand), the readiness-gate predicate and
-  // its refusal message, and the durable-queue paths.
+  // its refusal message, and the durable-queue paths. (Server v22 keeps
+  // the same surface; queue entries additionally carry a `mirrored`
+  // flag, visible via _internals.pendingRecords.)
   probeRecordMatch, recoverPendingRecords, matchStartBlocked, RECORDS_GATE_MESSAGE,
   OUTBOX_PATH, DEADLETTER_PATH,
 };

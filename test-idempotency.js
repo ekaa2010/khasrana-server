@@ -14,6 +14,15 @@
 //   - a READINESS GATE: while record_match is missing, starting a new
 //     online match is refused with a clear Arabic message.
 //
+// Server v22 (retest v91 V91-01..05) hardens the ORDERING, one theme —
+// durable-first, continuous sync: a record is enqueued (file + mirror
+// attempt) BEFORE its first delivery attempt; HTTP 408/429 are
+// retryable and honour Retry-After; a failed mirror upsert is retried
+// by the flusher until it lands; boot mirror recovery retries itself
+// with backoff and reads ALL pages (adopting a capped page size); and
+// a definitive 4xx moves the record to the dead-letter file — loudly,
+// mirror row kept — instead of dropping it.
+//
 // The mock below implements record_match AND pending_records semantics,
 // including a mode that APPLIES the write and then destroys the socket,
 // so the client sees a network error for a write that actually
@@ -63,6 +72,10 @@ let record404 = false;        // record_match does not exist (STEP 5 not run)
 let recordErrorOnce = 0;      // next record_match POST answers this status, no apply
 let recordErrorAlways = 0;    // every record_match POST answers this status, no apply
 let dropNextRecord = false;   // apply the write, then kill the socket (lost response)
+let recordRetryAfterOnce = null; // Retry-After header riding on the recordErrorOnce response
+let mirrorPostError = 0;      // pending_records POST answers this status (mirror write down)
+let mirrorGetError = 0;       // pending_records GET answers this status (mirror read down)
+let mirrorPageSize = 0;       // pending_records GET caps each page at this many rows (0 = no cap)
 
 function applyRecord(body) {
   const lk = body.p_match_key + "|" + body.p_user_id;
@@ -99,7 +112,13 @@ const mock = http.createServer((req, res) => {
       // not the function exists — a GET can never prove presence.
       if (req.method === "GET") return json(404, { code: "PGRST202", message: "Could not find the function public.record_match in the schema cache" });
       if (recordErrorAlways) return json(recordErrorAlways, { code: "XX000", message: "mock record error" });
-      if (recordErrorOnce) { const s = recordErrorOnce; recordErrorOnce = 0; return json(s, { code: "XX000", message: "mock record error" }); }
+      if (recordErrorOnce) {
+        const s = recordErrorOnce; recordErrorOnce = 0;
+        const h = { "Content-Type": "application/json" };
+        if (recordRetryAfterOnce) { h["Retry-After"] = recordRetryAfterOnce; recordRetryAfterOnce = null; }
+        res.writeHead(s, h);
+        return res.end(JSON.stringify({ code: "XX000", message: "mock record error" }));
+      }
       // The real function validates the result BEFORE any write; the boot
       // probe's sentinel relies on exactly this to prove presence safely.
       if (!body || !["win", "loss", "tie"].includes(body.p_result)) return json(400, { code: "P0001", message: "invalid result " + (body && body.p_result) });
@@ -108,12 +127,22 @@ const mock = http.createServer((req, res) => {
       return json(200, outcome);
     }
     if (url.pathname === "/rest/v1/pending_records") {
+      if (req.method === "POST" && mirrorPostError) return json(mirrorPostError, { code: "XX000", message: "mock mirror write error" });
+      if (req.method === "GET" && mirrorGetError) return json(mirrorGetError, { code: "XX000", message: "mock mirror read error" });
       if (req.method === "POST" && body) {
         const lk = body.match_key + "|" + body.user_id;
         if (!mirror.has(lk)) mirror.set(lk, { match_key: body.match_key, user_id: body.user_id, payload: body.payload, created_at: new Date().toISOString() });
         return json(201, "");
       }
-      if (req.method === "GET") return json(200, Array.from(mirror.values()));
+      if (req.method === "GET") {
+        // PostgREST-style paging: honour limit/offset, then apply the
+        // suite's page-size cap (a provider that silently caps pages).
+        const all = Array.from(mirror.values());
+        const off = parseInt(url.searchParams.get("offset") || "0", 10) || 0;
+        let lim = parseInt(url.searchParams.get("limit") || "0", 10) || all.length;
+        if (mirrorPageSize > 0) lim = Math.min(lim, mirrorPageSize);
+        return json(200, all.slice(off, off + lim));
+      }
       if (req.method === "DELETE") {
         const strip = (v) => (v || "").replace(/^eq\./, ""); // PostgREST filter syntax: match_key=eq.<value>
         mirror.delete(strip(url.searchParams.get("match_key")) + "|" + strip(url.searchParams.get("user_id")));
@@ -182,11 +211,12 @@ function wsClient(port) {
   process.env.KHASRANA_SB_URL = mockBase;
   process.env.KHASRANA_RECORDS_BACKOFF_MS = "5";   // keep the suite fast
   process.env.KHASRANA_RECORDS_FLUSH_MS = "150";   // pending queue flushes quickly
+  process.env.KHASRANA_RECORDS_RECOVERY_MS = "150"; // mirror-recovery retries are quick too
   let srv = require("./server.js");
   let recordMatchForSeat = srv.recordMatchForSeat;
   let publicState = srv.publicState;
 
-  check("exports: SERVER_VERSION is 21", srv.SERVER_VERSION === 21, "got " + srv.SERVER_VERSION);
+  check("exports: SERVER_VERSION is 22", srv.SERVER_VERSION === 22, "got " + srv.SERVER_VERSION);
   // Boot probe (production regression): PostgREST 404s a parameterless
   // GET on record_match even when the function exists, so the probe must
   // be a POST sentinel that fails inside the function's own validation.
@@ -354,7 +384,7 @@ function wsClient(port) {
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
     check("(d2) health reports DEGRADED + pending depth while STEP 5 is missing",
-      !!body && body.includes("Khasrana server OK v21") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
+      !!body && body.includes("Khasrana server OK v22") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
       JSON.stringify(body));
     check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5") && brokenErr.includes("missing at boot"), brokenErr.slice(0, 200));
     broken.kill();
@@ -365,7 +395,7 @@ function wsClient(port) {
     const t1 = Date.now();
     while (Date.now() - t1 < 8000) { body = await getHealth(18100); if (body && body.includes("records:ok")) break; await sleep(150); }
     check("(d2) health reports records:ok + pending depth against a healthy provider",
-      !!body && body.includes("Khasrana server OK v21") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
+      !!body && body.includes("Khasrana server OK v22") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
       JSON.stringify(body));
     healthy.kill();
   }
@@ -486,6 +516,165 @@ function wsClient(port) {
     check("(g) mid-match state carries matchKey null", mid.matchKey === null, JSON.stringify(mid.matchKey));
     const fin = publicState(Object.assign({}, base, { phase: "matchOver", matchKey: "key-123" }), 0);
     check("(g) finished state carries the matchKey", fin.matchKey === "key-123", JSON.stringify(fin.matchKey));
+  }
+
+  // --- (v22a) Kill-during-backoff: the record is durable BEFORE the first attempt (V91-01) ---
+  // v21 enqueued only after the attempt loop gave up, so a process kill
+  // during the backoff lost the record. v22 enqueues first: the file
+  // append happens synchronously inside the recordMatchForSeat call,
+  // before its promise can even settle.
+  {
+    const room = roomOf(["user-v22a", "user-other"]);
+    const k = randomUUID();
+    recordErrorAlways = 503;
+    const p = recordMatchForSeat(room, 0, [10, 40], 0, k); // deliberately NOT awaited yet
+    check("(v22a) record is in the file outbox BEFORE the first attempt completes", readFileSafe(OUTBOX).includes(k));
+    check("(v22a) record is queued in memory from the start", srv.pendingRecordsCount() === 1, "depth=" + srv.pendingRecordsCount());
+    await p; // all 5 attempts fail against the down provider
+    check("(v22a) still queued after the attempts are exhausted", srv.pendingRecordsCount() === 1 && !stats.has("user-v22a"), "depth=" + srv.pendingRecordsCount());
+    // "Kill" the process: a fresh module instance must find the record.
+    delete require.cache[require.resolve("./server.js")];
+    srv = require("./server.js");
+    recordMatchForSeat = srv.recordMatchForSeat;
+    publicState = srv.publicState;
+    check("(v22a) fresh instance recovers the record at boot", srv._internals.pendingRecords.has(k + "|user-v22a"), "depth=" + srv.pendingRecordsCount());
+    recordErrorAlways = 0; // provider recovers
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 8000);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-v22a");
+    check("(v22a) delivered exactly once after recovery", flushed && rows.length === 1 && s && s.played === 1 && s.wins === 1,
+      "rows=" + rows.length + " stats=" + JSON.stringify(s));
+  }
+
+  // --- (v22b) HTTP 429 + Retry-After: retryable, hint honoured (V91-02) ---
+  {
+    const room = roomOf(["user-v22b", "user-other"]);
+    const k = randomUUID();
+    recordErrorOnce = 429;
+    recordRetryAfterOnce = "1"; // seconds — far above the suite's 5ms backoff
+    const t0 = Date.now();
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    const elapsed = Date.now() - t0;
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-v22b");
+    check("(v22b) 429 retried: exactly 1 match row", rows.length === 1, "rows=" + rows.length);
+    check("(v22b) 429 retried: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
+    // At least 2 attempts: the seat's own retry, plus the flusher may
+    // legitimately deliver first during the 1s Retry-After wait (the
+    // entry is queued from the start; record_match idempotency keeps
+    // the overlap exactly-once, as the row/stat checks above prove).
+    check("(v22b) the 429 was retried, not dropped (≥2 attempts)", recordCalls(k).length >= 2, "calls=" + recordCalls(k).length);
+    check("(v22b) Retry-After honoured (waited ~1s, not the 5ms backoff)", elapsed >= 900, "elapsed=" + elapsed + "ms");
+    check("(v22b) nothing left queued", srv.pendingRecordsCount() === 0, "depth=" + srv.pendingRecordsCount());
+  }
+
+  // --- (v22f) Definitive 400: dead-lettered loudly, mirror kept, never dropped (V91-02) ---
+  {
+    const room = roomOf(["user-v22f", "user-other"]);
+    const k = randomUUID();
+    recordErrorAlways = 400;
+    const errs = [];
+    const origError = console.error;
+    console.error = (...a) => { errs.push(a.join(" ")); origError(...a); };
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    console.error = origError;
+    recordErrorAlways = 0;
+    check("(v22f) definitive 400 does NOT stay queued", srv.pendingRecordsCount() === 0, "depth=" + srv.pendingRecordsCount());
+    check("(v22f) the record EXISTS in the dead-letter file", readFileSafe(DEADLETTER).includes(k), readFileSafe(DEADLETTER).slice(0, 120));
+    check("(v22f) a loud ERROR log names the match key", errs.some((l) => l.includes("DEAD-LETTERED") && l.includes(k)), errs.join(" | ").slice(0, 200));
+    check("(v22f) the mirror row is KEPT for manual reconciliation", mirror.has(k + "|user-v22f"));
+    check("(v22f) nothing was delivered (no row, no stats)", matchRows.filter((r) => r.match_key === k).length === 0 && !stats.has("user-v22f"));
+    check("(v22f) the file outbox no longer holds it", !readFileSafe(OUTBOX).includes(k));
+    // Test cleanup: simulate the operator reconciling the dead letter —
+    // remove the kept mirror row so later recoveries don't resurrect it.
+    mirror.delete(k + "|user-v22f");
+  }
+
+  // --- (v22e) Mirror recovery paginates past a capped page size (V91-05) ---
+  {
+    const users = ["user-v22e1", "user-v22e2", "user-v22e3"];
+    const keys = users.map(() => randomUUID());
+    users.forEach((u, i) => {
+      const rec = {
+        matchKey: keys[i], userId: u, result: "win",
+        players: [{ name: "P0", score: 10, avatar: null }, { name: "P1", score: 40, avatar: null }],
+        myScore: 10, winnerName: "P0", mode: "online",
+      };
+      mirror.set(keys[i] + "|" + u, { match_key: keys[i], user_id: u, payload: rec, created_at: new Date().toISOString() });
+    });
+    mirrorPageSize = 2; // the provider silently caps every page at 2 rows
+    const getsBefore = mirrorCalls().filter((r) => r.method === "GET").length;
+    const merged = await srv.recoverPendingRecords();
+    mirrorPageSize = 0;
+    check("(v22e) recovery merged all 3 rows despite the 2-row page cap",
+      merged >= 3 && keys.every((k, i) => srv._internals.pendingRecords.has(k + "|" + users[i]) || stats.has(users[i])),
+      "merged=" + merged);
+    const gets = mirrorCalls().filter((r) => r.method === "GET").length - getsBefore;
+    check("(v22e) recovery paged (more than one GET)", gets >= 2, "gets=" + gets);
+    const allIn = await until(() => users.every((u) => stats.has(u)), 8000);
+    check("(v22e) all 3 delivered exactly once",
+      allIn && keys.every((k) => matchRows.filter((r) => r.match_key === k).length === 1) && users.every((u) => stats.get(u).played === 1),
+      JSON.stringify(users.map((u) => stats.get(u))));
+    check("(v22e) mirror rows deleted after delivery", keys.every((k, i) => !mirror.has(k + "|" + users[i])));
+  }
+
+  // --- (v22c) Mirror failure at enqueue heals; a wiped disk is saved by the mirror (V91-03) ---
+  {
+    const room = roomOf(["user-v22c", "user-other"]);
+    const k = randomUUID();
+    record404 = true;      // the RPC is missing the whole first act
+    mirrorPostError = 503; // ...and the mirror write is down at enqueue time
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    check("(v22c) record queued on disk despite mirror + RPC both down",
+      srv.pendingRecordsCount() === 1 && readFileSafe(OUTBOX).includes(k), "depth=" + srv.pendingRecordsCount());
+    check("(v22c) not mirrored yet", !mirror.has(k + "|user-v22c"));
+    mirrorPostError = 0; // the mirror recovers while the RPC is still missing
+    const mirrored = await until(() => mirror.has(k + "|user-v22c"), 5000);
+    check("(v22c) the flusher re-mirrors the entry once the mirror recovers", mirrored);
+    const ent = srv._internals.pendingRecords.get(k + "|user-v22c");
+    check("(v22c) the entry is flagged mirrored", !!ent && ent.mirrored === true);
+    // Wipe the local disk layer entirely (a redeploy): only the mirror
+    // can bring the record back now.
+    fs.rmSync(OUTBOX, { force: true });
+    delete require.cache[require.resolve("./server.js")];
+    srv = require("./server.js");
+    recordMatchForSeat = srv.recordMatchForSeat;
+    publicState = srv.publicState;
+    const recovered = await until(() => srv._internals.pendingRecords.has(k + "|user-v22c"), 5000);
+    check("(v22c) fresh instance recovers the record from the mirror alone", recovered, "depth=" + srv.pendingRecordsCount());
+    record404 = false; // the RPC returns
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 8000);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-v22c");
+    check("(v22c) delivered exactly once after the RPC returns", flushed && rows.length === 1 && s && s.played === 1 && s.wins === 1,
+      "rows=" + rows.length + " stats=" + JSON.stringify(s));
+    check("(v22c) mirror row deleted after delivery", !mirror.has(k + "|user-v22c"));
+  }
+
+  // --- (v22d) A failed boot mirror read heals itself — no restart (V91-04) ---
+  {
+    const k = randomUUID();
+    const rec = {
+      matchKey: k, userId: "user-v22d", result: "win",
+      players: [{ name: "P0", score: 10, avatar: null }, { name: "P1", score: 40, avatar: null }],
+      myScore: 10, winnerName: "P0", mode: "online",
+    };
+    mirror.set(k + "|user-v22d", { match_key: k, user_id: "user-v22d", payload: rec, created_at: new Date().toISOString() });
+    mirrorGetError = 503; // the boot recovery read will fail
+    delete require.cache[require.resolve("./server.js")];
+    srv = require("./server.js");
+    recordMatchForSeat = srv.recordMatchForSeat;
+    publicState = srv.publicState;
+    await sleep(300); // boot read + at least one retry have failed by now
+    check("(v22d) the failed boot read merged nothing yet", srv.pendingRecordsCount() === 0 && !stats.has("user-v22d"), "depth=" + srv.pendingRecordsCount());
+    mirrorGetError = 0; // the provider recovers — WITHOUT another restart
+    const delivered = await until(() => stats.has("user-v22d"), 8000);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-v22d");
+    check("(v22d) recovery self-heals and delivers exactly once", delivered && rows.length === 1 && s && s.played === 1 && s.wins === 1,
+      "rows=" + rows.length + " stats=" + JSON.stringify(s));
+    const mirrorGone = await until(() => !mirror.has(k + "|user-v22d"), 3000);
+    check("(v22d) mirror row deleted after delivery", mirrorGone);
   }
 
   // --- (dead-letter) An entry undeliverable for 7 days is dead-lettered, never deleted ---
