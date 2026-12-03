@@ -1,36 +1,36 @@
 "use strict";
-// Server v20 — atomic trusted records (retest v89 V89-01/03/04/05).
-// STEP 5 (migrations/record-match-atomic.sql) replaces the v19 two-step
-// write (matches insert + apply_ranked_result RPC) with ONE function —
-// record_match — that commits the idempotency ledger entry, the match
-// row and the ranked increment in a single transaction, keyed by the
-// match key. This suite stubs PostgREST with a local HTTP mock that
-// faithfully implements those semantics — including a mode that APPLIES
-// the write and then destroys the socket, so the client sees a network
-// error for a write that actually committed.
+// Server v21 — durable trusted records (retest v90 V90-01/02, on top of
+// the v20 atomic write). STEP 5 (record_match) still does the delivery:
+// ONE function that commits the idempotency ledger entry, the match row
+// and the ranked increment in a single transaction, keyed by the match
+// key. What v21 adds is DURABILITY for the records that cannot be
+// delivered yet:
+//   - a FILE outbox (append + fsync before a record counts as queued;
+//     atomic rewrite on removal) — the queue survives a process restart;
+//   - a Supabase MIRROR (pending_records, STEP 6) — the queue survives
+//     even a full redeploy; boot recovery merges it back;
+//   - NO silent loss: a 404 no longer drops a queued record, and the
+//     only exit besides delivery is the 7-day dead-letter file (loud);
+//   - a READINESS GATE: while record_match is missing, starting a new
+//     online match is refused with a clear Arabic message.
 //
-// Scenarios: (a) 503 once, then success → exactly 1 row + played=1;
-// (b) response dropped after commit → retry → still 1 row + played=1;
-// (par) two parallel results with different keys → played=2;
-// (c) persistent 503 → pending queue → provider recovers → flush →
-// exactly 1 row + played=1; (d) 404 → NO legacy/table fallback at all,
-// recordsDegraded set, /health reports DEGRADED (child process), and a
-// later success clears the flag; (e) the [50,50,100] tie matrix through
-// the single-call path; (f) the KH-11 lifecycle sweep reaps stale
-// rooms/tokens/join-throttle entries and keeps fresh ones;
-// (g) matchKey exposure in the public state; (probe) the boot probe is a
-// POST sentinel that fails inside the function's result validation —
-// the mock 404s GETs on the rpc path exactly like production PostgREST,
-// so a GET-based probe would report DEGRADED against a healthy provider.
+// The mock below implements record_match AND pending_records semantics,
+// including a mode that APPLIES the write and then destroys the socket,
+// so the client sees a network error for a write that actually
+// committed.
 //
 // IMPORTANT: no real key is used anywhere here — the "service key" is
 // the fake value "service-test-key", and the mock runs on localhost only.
 const http = require("http");
 const { spawn } = require("child_process");
 const path = require("path");
+const fs = require("fs");
+const os = require("os");
 const { randomUUID } = require("crypto");
+const WebSocket = require("ws");
 
 const SERVICE_KEY = "service-test-key";
+const GATE_MESSAGE = "السيرفر بيتصلّح دلوقتي — تسجيل النتائج واقف مؤقتاً، جرّب كمان شوية";
 
 let passed = 0, failed = 0;
 function check(name, cond, extra) {
@@ -44,11 +44,21 @@ async function until(fn, timeoutMs) {
   return fn();
 }
 
-// ---- Mock PostgREST implementing STEP 5 record_match semantics ----
+// Throwaway durable-queue files for this suite run (set BEFORE the
+// server module is required — it resolves its paths at startup).
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "khasrana-v21-test-"));
+const OUTBOX = path.join(tmpDir, "pending-records.jsonl");
+const DEADLETTER = path.join(tmpDir, "dead-letter.jsonl");
+process.env.KHASRANA_OUTBOX_PATH = OUTBOX;
+process.env.KHASRANA_DEADLETTER_PATH = DEADLETTER;
+function readFileSafe(p) { try { return fs.readFileSync(p, "utf8"); } catch { return ""; } }
+
+// ---- Mock PostgREST: STEP 5 record_match + STEP 6 pending_records ----
 const reqs = [];              // every request: {method, path, headers, body}
 const stats = new Map();      // userId -> {played, wins, losses, ties}
 const ledger = new Set();     // "match_key|user_id" already applied
 const matchRows = [];         // rows written by record_match
+const mirror = new Map();     // "match_key|user_id" -> {match_key, user_id, payload, created_at}
 let record404 = false;        // record_match does not exist (STEP 5 not run)
 let recordErrorOnce = 0;      // next record_match POST answers this status, no apply
 let recordErrorAlways = 0;    // every record_match POST answers this status, no apply
@@ -97,8 +107,21 @@ const mock = http.createServer((req, res) => {
       if (dropNextRecord) { dropNextRecord = false; req.socket.destroy(); return; } // committed, response lost
       return json(200, outcome);
     }
-    // The v19 endpoints stay implemented so the suite can prove the v20
-    // flow never touches them.
+    if (url.pathname === "/rest/v1/pending_records") {
+      if (req.method === "POST" && body) {
+        const lk = body.match_key + "|" + body.user_id;
+        if (!mirror.has(lk)) mirror.set(lk, { match_key: body.match_key, user_id: body.user_id, payload: body.payload, created_at: new Date().toISOString() });
+        return json(201, "");
+      }
+      if (req.method === "GET") return json(200, Array.from(mirror.values()));
+      if (req.method === "DELETE") {
+        const strip = (v) => (v || "").replace(/^eq\./, ""); // PostgREST filter syntax: match_key=eq.<value>
+        mirror.delete(strip(url.searchParams.get("match_key")) + "|" + strip(url.searchParams.get("user_id")));
+        return json(200, "");
+      }
+    }
+    // The v19 endpoints stay implemented so the suite can prove the
+    // trusted flow never touches them.
     if (url.pathname === "/rest/v1/rpc/apply_ranked_result") return json(200, null);
     if (url.pathname === "/rest/v1/matches") return json(201, "");
     if (url.pathname === "/rest/v1/ranked_stats") return json(200, []);
@@ -114,6 +137,9 @@ function legacyCalls() {
     r.path.includes("/rest/v1/rpc/apply_ranked_result") ||
     (r.path.includes("/rest/v1/matches") && r.method === "POST") ||
     r.path.includes("/rest/v1/ranked_stats"));
+}
+function mirrorCalls() {
+  return reqs.filter((r) => r.path.includes("/rest/v1/pending_records"));
 }
 
 function roomOf(users) {
@@ -132,6 +158,23 @@ function getHealth(port) {
   });
 }
 
+function wsClient(port) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket("ws://127.0.0.1:" + port);
+    const c = { ws, msgs: [], errors: [], seat: -1, code: null };
+    ws.on("message", (d) => {
+      try {
+        const m = JSON.parse(d.toString());
+        c.msgs.push(m);
+        if (m.t === "error") c.errors.push(m);
+        if (m.t === "joined") { c.seat = m.seat; c.code = m.code; }
+      } catch { /* ignore */ }
+    });
+    ws.on("open", () => resolve(c));
+    ws.on("error", reject);
+  });
+}
+
 (async () => {
   await new Promise((res) => mock.listen(0, "127.0.0.1", res));
   const mockBase = "http://127.0.0.1:" + mock.address().port;
@@ -139,15 +182,14 @@ function getHealth(port) {
   process.env.KHASRANA_SB_URL = mockBase;
   process.env.KHASRANA_RECORDS_BACKOFF_MS = "5";   // keep the suite fast
   process.env.KHASRANA_RECORDS_FLUSH_MS = "150";   // pending queue flushes quickly
-  const srv = require("./server.js");
-  const { recordMatchForSeat, publicState } = srv;
+  let srv = require("./server.js");
+  let recordMatchForSeat = srv.recordMatchForSeat;
+  let publicState = srv.publicState;
 
-  check("exports: SERVER_VERSION is 20", srv.SERVER_VERSION === 20, "got " + srv.SERVER_VERSION);
+  check("exports: SERVER_VERSION is 21", srv.SERVER_VERSION === 21, "got " + srv.SERVER_VERSION);
   // Boot probe (production regression): PostgREST 404s a parameterless
   // GET on record_match even when the function exists, so the probe must
   // be a POST sentinel that fails inside the function's own validation.
-  // The mock above behaves exactly like production (GET → 404 PGRST202,
-  // sentinel POST → 400 'invalid result', no write).
   await until(() => reqs.some((r) => r.body && r.body.p_match_key === "__probe__"), 3000);
   await sleep(50); // let the probe's response land and settle the flag
   check("boot probe: records not degraded against a healthy provider", srv.recordsDegraded() === false);
@@ -218,7 +260,60 @@ function getHealth(port) {
     check("(c) flushed exactly once: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
   }
 
-  // --- (d) 404: NO fallback of any kind, degraded set, later success clears it ---
+  // --- (restart) The queue survives a process restart (V90-01) ---
+  // Queue a record while the provider is down, prove BOTH durable
+  // layers hold it, then simulate a restart by dropping the module from
+  // the require cache and loading it fresh: the new instance must find
+  // the record in the file outbox at boot, and after the provider
+  // recovers it is delivered exactly once, leaving the file empty and
+  // the mirror row deleted.
+  {
+    const room = roomOf(["user-restart", "user-other"]);
+    const k = randomUUID();
+    recordErrorAlways = 503;
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    check("(restart) record queued while the provider is down", srv.pendingRecordsCount() === 1, "depth=" + srv.pendingRecordsCount());
+    check("(restart) the file outbox holds the record", readFileSafe(OUTBOX).includes(k));
+    await until(() => mirror.has(k + "|user-restart"), 3000);
+    check("(restart) the pending_records mirror holds the record", mirror.has(k + "|user-restart"));
+    // Simulate the restart: a completely fresh module instance.
+    delete require.cache[require.resolve("./server.js")];
+    srv = require("./server.js");
+    recordMatchForSeat = srv.recordMatchForSeat;
+    publicState = srv.publicState;
+    check("(restart) fresh instance recovers the queue from disk at boot", srv.pendingRecordsCount() === 1, "depth=" + srv.pendingRecordsCount());
+    recordErrorAlways = 0; // provider recovers
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 8000);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-restart");
+    check("(restart) delivered after recovery", flushed && rows.length === 1, "rows=" + rows.length);
+    check("(restart) delivered exactly once: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
+    check("(restart) file outbox is empty after delivery", !readFileSafe(OUTBOX).includes(k), readFileSafe(OUTBOX).slice(0, 120));
+    check("(restart) mirror row deleted after delivery", !mirror.has(k + "|user-restart"));
+  }
+
+  // --- (mirror-boot) A mirror-only record is recovered on boot (STEP 6) ---
+  {
+    const k = randomUUID();
+    const rec = {
+      matchKey: k, userId: "user-mirror", result: "loss",
+      players: [{ name: "P0", score: 40, avatar: null }, { name: "P1", score: 10, avatar: null }],
+      myScore: 40, winnerName: "P1", mode: "online",
+    };
+    mirror.set(k + "|user-mirror", { match_key: k, user_id: "user-mirror", payload: rec, created_at: new Date().toISOString() });
+    check("(mirror-boot) file outbox does not hold the record yet", !readFileSafe(OUTBOX).includes(k));
+    const merged = await srv.recoverPendingRecords();
+    check("(mirror-boot) boot recovery merges the mirror row", merged >= 1 && srv.pendingRecordsCount() >= 1, "merged=" + merged);
+    check("(mirror-boot) the merged record joins the file outbox", readFileSafe(OUTBOX).includes(k));
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 8000);
+    const rows = matchRows.filter((r) => r.match_key === k);
+    const s = stats.get("user-mirror");
+    check("(mirror-boot) delivered exactly once", flushed && rows.length === 1 && s && s.played === 1 && s.losses === 1,
+      "rows=" + rows.length + " stats=" + JSON.stringify(s));
+    check("(mirror-boot) mirror row deleted after delivery", !mirror.has(k + "|user-mirror"));
+  }
+
+  // --- (d) 404: queued durably, NOT dropped, delivered when STEP 5 lands (V90-02) ---
   {
     const room = roomOf(["user-404", "user-other"]);
     const k = randomUUID();
@@ -227,43 +322,111 @@ function getHealth(port) {
     await recordMatchForSeat(room, 0, [10, 40], 0, k);
     check("(d) 404: record_match attempted exactly once (no retry)", recordCalls(k).length === 1, "calls=" + recordCalls(k).length);
     check("(d) 404: NO legacy/table fallback calls at all", legacyCalls().length === legacyBefore, "legacy=" + (legacyCalls().length - legacyBefore));
-    check("(d) 404: nothing queued, nothing written", srv.pendingRecordsCount() === 0 && !stats.has("user-404"));
+    check("(d) 404: the record is QUEUED, not dropped", srv.pendingRecordsCount() === 1 && !stats.has("user-404"), "depth=" + srv.pendingRecordsCount());
+    check("(d) 404: the file outbox holds the queued record", readFileSafe(OUTBOX).includes(k));
     check("(d) 404: recordsDegraded is set", srv.recordsDegraded() === true);
-    record404 = false;
-    const k2 = randomUUID();
-    await recordMatchForSeat(room, 0, [10, 40], 0, k2);
-    check("(d) first success after the 404 clears recordsDegraded", srv.recordsDegraded() === false);
+    await sleep(600); // several flush cycles against the missing function
+    check("(d) 404: still queued after flush cycles (never dropped)", srv.pendingRecordsCount() === 1 && !stats.has("user-404"), "depth=" + srv.pendingRecordsCount());
+    check("(d) 404: flush retries never fall back either", legacyCalls().length === legacyBefore);
+    record404 = false; // STEP 5 lands
+    const flushed = await until(() => srv.pendingRecordsCount() === 0, 8000);
     const s = stats.get("user-404");
-    check("(d) the recovered write lands normally", s && s.played === 1, JSON.stringify(s));
+    check("(d) delivered once the function appears", flushed && s && s.played === 1 && s.wins === 1, JSON.stringify(s));
+    check("(d) delivery clears recordsDegraded", srv.recordsDegraded() === false);
   }
 
-  // --- (d2) /health reports the records state (real child processes) ---
+  // --- (d2) /health reports the records state + pending depth (child processes) ---
   {
-    const childEnv = (port) => Object.assign({}, process.env, {
+    const childEnv = (port, tag) => Object.assign({}, process.env, {
       PORT: String(port), SUPABASE_SERVICE_KEY: SERVICE_KEY, KHASRANA_SB_URL: mockBase,
       KHASRANA_RECORDS_BACKOFF_MS: "5", KHASRANA_RECORDS_FLUSH_MS: "150",
+      KHASRANA_OUTBOX_PATH: path.join(tmpDir, "child-" + tag + ".jsonl"),
+      KHASRANA_DEADLETTER_PATH: path.join(tmpDir, "child-" + tag + "-dead.jsonl"),
     });
     // Broken provider (record_match missing): health must say DEGRADED
-    // and the boot log must name STEP 5.
+    // (with the pending depth) and the boot log must name STEP 5.
     record404 = true;
-    const broken = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18099), stdio: ["ignore", "pipe", "pipe"] });
+    const broken = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18099, "broken"), stdio: ["ignore", "pipe", "pipe"] });
     let brokenErr = "";
     broken.stderr.on("data", (d) => { brokenErr += d; });
     broken.stdout.on("data", (d) => { brokenErr += d; });
     let body = null;
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
-    check("(d2) health reports DEGRADED while STEP 5 is missing", !!body && body.includes("Khasrana server OK v20") && body.includes("records:DEGRADED (STEP 5 migration missing)"), JSON.stringify(body));
+    check("(d2) health reports DEGRADED + pending depth while STEP 5 is missing",
+      !!body && body.includes("Khasrana server OK v21") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
+      JSON.stringify(body));
     check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5") && brokenErr.includes("missing at boot"), brokenErr.slice(0, 200));
     broken.kill();
-    // Healthy provider: health must say records:ok.
+    // Healthy provider: health must say records:ok with the depth.
     record404 = false;
-    const healthy = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18100), stdio: ["ignore", "pipe", "pipe"] });
+    const healthy = spawn(process.execPath, [path.join(__dirname, "server.js")], { env: childEnv(18100, "healthy"), stdio: ["ignore", "pipe", "pipe"] });
     body = null;
     const t1 = Date.now();
     while (Date.now() - t1 < 8000) { body = await getHealth(18100); if (body && body.includes("records:ok")) break; await sleep(150); }
-    check("(d2) health reports records:ok against a healthy provider", !!body && body.includes("Khasrana server OK v20") && body.includes("records:ok") && !body.includes("DEGRADED"), JSON.stringify(body));
+    check("(d2) health reports records:ok + pending depth against a healthy provider",
+      !!body && body.includes("Khasrana server OK v21") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
+      JSON.stringify(body));
     healthy.kill();
+  }
+
+  // --- (gate-unit) The readiness gate follows recordsDegraded ---
+  {
+    check("(gate) gate is open while records are healthy", srv.matchStartBlocked() === false);
+    check("(gate) the refusal message is the agreed Arabic text", srv.RECORDS_GATE_MESSAGE === GATE_MESSAGE, srv.RECORDS_GATE_MESSAGE);
+    record404 = true;
+    await srv.probeRecordMatch();
+    check("(gate) a missing function closes the gate", srv.recordsDegraded() === true && srv.matchStartBlocked() === true);
+    record404 = false;
+    await srv.probeRecordMatch();
+    check("(gate) a successful re-probe lifts the gate automatically", srv.recordsDegraded() === false && srv.matchStartBlocked() === false);
+  }
+
+  // --- (gate-ws) Match start is refused over WS while degraded, then works ---
+  {
+    record404 = true;
+    const child = spawn(process.execPath, [path.join(__dirname, "server.js")], {
+      env: Object.assign({}, process.env, {
+        PORT: "18101", SUPABASE_SERVICE_KEY: SERVICE_KEY, KHASRANA_SB_URL: mockBase,
+        KHASRANA_RECORDS_BACKOFF_MS: "5", KHASRANA_RECORDS_FLUSH_MS: "150", KHASRANA_RECORDS_REPROBE_MS: "300",
+        KHASRANA_OUTBOX_PATH: path.join(tmpDir, "child-gate.jsonl"),
+        KHASRANA_DEADLETTER_PATH: path.join(tmpDir, "child-gate-dead.jsonl"),
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childLog = "";
+    child.stderr.on("data", (d) => { childLog += d; });
+    child.stdout.on("data", (d) => { childLog += d; });
+    let body = null;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) { body = await getHealth(18101); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
+    check("(gate-ws) child boots degraded (STEP 5 missing)", !!body && body.includes("records:DEGRADED"), JSON.stringify(body));
+    const A = await wsClient(18101);
+    A.ws.send(JSON.stringify({ t: "create", name: "راشد", size: 2 }));
+    await until(() => !!A.code, 3000);
+    const B = await wsClient(18101);
+    B.ws.send(JSON.stringify({ t: "join", code: A.code, name: "صاحب" }));
+    await until(() => B.seat === 1, 3000);
+    check("(gate-ws) room creation and joining still work while degraded", !!A.code && B.seat === 1, "code=" + A.code + " seat=" + B.seat);
+    A.ws.send(JSON.stringify({ t: "start" }));
+    const refused = await until(() => A.errors.some((e) => e.code === "records-down"), 3000);
+    check("(gate-ws) match start is refused with the records-down error", refused, JSON.stringify(A.errors));
+    check("(gate-ws) the refusal carries the Arabic gate message",
+      A.errors.some((e) => e.code === "records-down" && e.error === GATE_MESSAGE), JSON.stringify(A.errors));
+    check("(gate-ws) the room stayed in the lobby (no state broadcast)", !A.msgs.some((m) => m.t === "state" && m.phase === "playing"));
+    check("(gate-ws) the refusal is logged server-side", childLog.includes("match start refused"), childLog.slice(0, 200));
+    record404 = false; // STEP 5 lands; the child's 300ms re-probe must lift the gate
+    let lifted = false;
+    const t2 = Date.now();
+    while (Date.now() - t2 < 8000) { const h = await getHealth(18101); if (h && h.includes("records:ok")) { lifted = true; break; } await sleep(150); }
+    check("(gate-ws) the gate lifts by itself after recovery (re-probe)", lifted);
+    A.errors.length = 0;
+    A.ws.send(JSON.stringify({ t: "start" }));
+    const started = await until(() => A.msgs.some((m) => m.t === "state" && m.phase === "playing"), 5000);
+    check("(gate-ws) match start works again once the gate lifts", started && !A.errors.some((e) => e.code === "records-down"),
+      "msgs=" + JSON.stringify(A.msgs.map((m) => m.t + ":" + (m.phase || ""))));
+    A.ws.close(); B.ws.close();
+    child.kill();
   }
 
   // --- (e) 3-player tie at the minimum: [50,50,100] → tie / tie / loss, one call per seat ---
@@ -325,8 +488,35 @@ function getHealth(port) {
     check("(g) finished state carries the matchKey", fin.matchKey === "key-123", JSON.stringify(fin.matchKey));
   }
 
-  // --- Global: the v20 trusted flow never touched the v19 endpoints ---
+  // --- (dead-letter) An entry undeliverable for 7 days is dead-lettered, never deleted ---
+  {
+    const room = roomOf(["user-dead", "user-other"]);
+    const k = randomUUID();
+    recordErrorAlways = 503;
+    await recordMatchForSeat(room, 0, [10, 40], 0, k);
+    check("(dead) record queued while the provider is down", srv.pendingRecordsCount() === 1, "depth=" + srv.pendingRecordsCount());
+    await until(() => mirror.has(k + "|user-dead"), 3000);
+    // Age the entry past the 7-day threshold, then let a flush cycle run.
+    const entry = srv._internals.pendingRecords.get(k + "|user-dead");
+    check("(dead) the live queue entry is reachable for ageing", !!entry);
+    entry.firstFailedAt = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    const errs = [];
+    const origError = console.error;
+    console.error = (...a) => { errs.push(a.join(" ")); origError(...a); };
+    const gone = await until(() => srv.pendingRecordsCount() === 0, 8000);
+    console.error = origError;
+    check("(dead) the aged entry leaves the queue", gone, "depth=" + srv.pendingRecordsCount());
+    check("(dead) it EXISTS in the dead-letter file (not silently deleted)", readFileSafe(DEADLETTER).includes(k), readFileSafe(DEADLETTER).slice(0, 120));
+    check("(dead) a loud ERROR log names the match key", errs.some((l) => l.includes("DEAD-LETTERED") && l.includes(k)), errs.join(" | ").slice(0, 200));
+    check("(dead) the mirror row is KEPT for manual reconciliation", mirror.has(k + "|user-dead"));
+    check("(dead) the file outbox no longer holds it", !readFileSafe(OUTBOX).includes(k));
+    check("(dead) it was never delivered (no row, no stats)", matchRows.filter((r) => r.match_key === k).length === 0 && !stats.has("user-dead"));
+    recordErrorAlways = 0;
+  }
+
+  // --- Global: the trusted flow never touched the v19 endpoints ---
   check("global: zero legacy two-step calls across the whole suite", legacyCalls().length === 0, "legacy=" + legacyCalls().length);
+  check("global: the mirror layer was exercised (STEP 6)", mirrorCalls().length > 0, "mirror calls=" + mirrorCalls().length);
 
   mock.close();
   console.log("\n" + passed + " passed, " + failed + " failed");

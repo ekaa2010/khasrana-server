@@ -23,7 +23,15 @@ function health() {
 
 function run(file) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(__dirname, file)], { stdio: "inherit" });
+    const child = spawn(process.execPath, [path.join(__dirname, file)], {
+      stdio: "inherit",
+      // Suites that exercise the durable records queue get throwaway
+      // outbox/dead-letter files in the temp dir, never in the repo.
+      env: Object.assign({}, process.env, {
+        KHASRANA_OUTBOX_PATH: path.join(require("os").tmpdir(), "khasrana-test-outbox-" + process.pid + ".jsonl"),
+        KHASRANA_DEADLETTER_PATH: path.join(require("os").tmpdir(), "khasrana-test-deadletter-" + process.pid + ".jsonl"),
+      }),
+    });
     child.on("exit", (code) => resolve(code === 0));
     child.on("error", () => resolve(false));
   });

@@ -4,6 +4,8 @@
 // engine as the local game, and never sends a player anyone else's cards.
 const http = require("http");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
@@ -25,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 20;
+const SERVER_VERSION = 21;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -277,6 +279,10 @@ async function updateRankedStatsLegacy(userId, result, headers) {
   }
 }
 // ---- Trusted records v20: ONE atomic write per seat (STEP 5) ----
+// Server v21 (retest v90 V90-01/02) makes the pending queue durable
+// (file outbox + pending_records mirror, STEP 6), removes every silent
+// drop, and gates new match starts while record_match is missing — see
+// the queue implementation below.
 // Retest v89 (V89-01/03/04/05): the v19 flow wrote the match row and the
 // ranked increment as two separate REST calls, so a lost response or a
 // transient 5xx between them could leave a row without its count (or the
@@ -296,19 +302,33 @@ const RECORDS_FLUSH_MS = (() => {
   const v = parseInt(process.env.KHASRANA_RECORDS_FLUSH_MS || "", 10);
   return Number.isInteger(v) && v > 0 ? v : 30 * 1000;
 })();
-const RECORDS_MAX_PENDING_MS = (() => {
-  const v = parseInt(process.env.KHASRANA_RECORDS_MAX_PENDING_MS || "", 10);
-  return Number.isInteger(v) && v > 0 ? v : 2 * 60 * 60 * 1000;
+const RECORDS_DEADLETTER_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_DEADLETTER_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 7 * 24 * 60 * 60 * 1000;
+})();
+const RECORDS_REPROBE_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_RECORDS_REPROBE_MS || "", 10);
+  return Number.isInteger(v) && v > 0 ? v : 60 * 1000;
 })();
 const RECORD_MAX_ATTEMPTS = 5;
 // True while record_match is known to be missing (the boot probe or a
 // call returned 404). Surfaced on /health; cleared by the first
-// successful record_match call.
+// successful record_match call or by a successful re-probe. While it is
+// set, starting a NEW online match is refused (readiness gate below) —
+// matches already running are never interrupted.
+// Server v21 (retest v90 V90-01/02): the pending queue is DURABLE. A
+// record enters it only after being appended (with fsync) to the file
+// outbox on local disk, and it is mirrored into the Supabase
+// pending_records table (STEP 6) whenever PostgREST is reachable, so
+// the queue survives a process restart — and even a full redeploy, via
+// the mirror, which the boot recovery reads back. Entries are NEVER
+// silently dropped: they stay queued until delivered, and only an entry
+// undeliverable for over RECORDS_DEADLETTER_MS (7 days) moves to the
+// dead-letter file, with a loud ERROR log — it is never deleted from
+// existence, and its mirror row is kept.
+const OUTBOX_PATH = process.env.KHASRANA_OUTBOX_PATH || path.join(__dirname, "data", "pending-records.jsonl");
+const DEADLETTER_PATH = process.env.KHASRANA_DEADLETTER_PATH || path.join(__dirname, "data", "dead-letter.jsonl");
 let recordsDegraded = false;
-// Records whose provider calls kept failing: retried by the flusher
-// below until they land or age out. The queue is IN MEMORY — a process
-// restart loses it, an accepted limitation of the same class as the
-// in-memory rooms (a restart already drops every live room with it).
 const pendingRecords = new Map(); // "match_key|user_id" -> {rec, firstFailedAt}
 
 function recordsMigrationError(what) {
@@ -371,18 +391,152 @@ async function attemptRecordMatch(rec, maxAttempts) {
   return outcome;
 }
 
+// ---- Durable pending queue (server v21): file outbox + STEP 6 mirror ----
+// The file layer is the queue's source of truth on this host: an entry
+// is appended (and fsync'd) BEFORE it counts as queued, and removed by
+// an atomic rewrite (temp file + rename) once delivered or
+// dead-lettered, so a crash at any point leaves a consistent file. The
+// mirror layer (public.pending_records, STEP 6) additionally survives a
+// full redeploy that wipes the local disk: boot recovery merges it back
+// into the queue. Delivery is always through the idempotent
+// record_match, so an entry recovered twice is still delivered once.
+function outboxAppend(entry) {
+  fs.mkdirSync(path.dirname(OUTBOX_PATH), { recursive: true });
+  const fd = fs.openSync(OUTBOX_PATH, "a");
+  try {
+    fs.writeSync(fd, JSON.stringify({ rec: entry.rec, firstFailedAt: entry.firstFailedAt }) + "\n");
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+function outboxRewrite() {
+  fs.mkdirSync(path.dirname(OUTBOX_PATH), { recursive: true });
+  const tmp = OUTBOX_PATH + ".tmp";
+  const lines = Array.from(pendingRecords.values())
+    .map((e) => JSON.stringify({ rec: e.rec, firstFailedAt: e.firstFailedAt }));
+  const fd = fs.openSync(tmp, "w");
+  try {
+    fs.writeSync(fd, lines.length ? lines.join("\n") + "\n" : "");
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, OUTBOX_PATH);
+}
+function outboxRewriteQuiet() {
+  try { outboxRewrite(); } catch (e) { console.error("[records] file outbox rewrite failed (" + (e && e.message ? e.message : e) + ") — queue state is still held in memory and in the mirror"); }
+}
+function loadOutboxFromDisk() {
+  let raw;
+  try { raw = fs.readFileSync(OUTBOX_PATH, "utf8"); }
+  catch (e) {
+    if (e && e.code !== "ENOENT") console.error("[records] file outbox unreadable (" + (e && e.message ? e.message : e) + ") — relying on the pending_records mirror");
+    return;
+  }
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (!obj || !obj.rec || !obj.rec.matchKey || !obj.rec.userId) continue;
+      const key = obj.rec.matchKey + "|" + obj.rec.userId;
+      if (!pendingRecords.has(key)) {
+        pendingRecords.set(key, { rec: obj.rec, firstFailedAt: obj.firstFailedAt || Date.now() });
+      }
+    } catch { console.warn("[records] skipped a malformed line in the file outbox"); }
+  }
+  if (pendingRecords.size) console.log("[records] recovered " + pendingRecords.size + " pending record(s) from the file outbox");
+}
+function serviceHeaders(extra) {
+  return Object.assign({ apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY }, extra || {});
+}
+// Mirror writes are best-effort: a failure here never blocks the file
+// layer or a delivery attempt.
+async function mirrorUpsert(rec) {
+  try {
+    await fetch(SB_URL + "/rest/v1/pending_records?on_conflict=match_key,user_id", {
+      method: "POST",
+      headers: serviceHeaders({ "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates" }),
+      body: JSON.stringify({ match_key: rec.matchKey, user_id: rec.userId, payload: rec }),
+    });
+  } catch { /* mirror is a second layer; the file outbox already holds the record */ }
+}
+async function mirrorDelete(rec) {
+  try {
+    await fetch(SB_URL + "/rest/v1/pending_records?match_key=eq." + encodeURIComponent(rec.matchKey) + "&user_id=eq." + encodeURIComponent(rec.userId), {
+      method: "DELETE",
+      headers: serviceHeaders(),
+    });
+  } catch { /* a stale mirror row is re-delivered idempotently on the next boot, never double-counted */ }
+}
+// Boot recovery, mirror layer: fetch every mirrored pending record and
+// merge it into the queue (deduped against the file layer by
+// match_key|user_id). Merged entries are also written into the file
+// outbox so both layers hold them from then on.
+async function recoverPendingRecords() {
+  if (!TRUSTED_RECORDS) return 0;
+  let rows;
+  try {
+    const r = await fetch(SB_URL + "/rest/v1/pending_records?select=match_key,user_id,payload,created_at", { headers: serviceHeaders() });
+    if (!r.ok) {
+      console.warn("[records] pending_records mirror unreadable at boot (HTTP " + r.status + ") — relying on the file outbox");
+      return 0;
+    }
+    rows = await r.json();
+  } catch (e) {
+    console.warn("[records] pending_records mirror unreachable at boot (" + (e && e.message ? e.message : e) + ") — relying on the file outbox");
+    return 0;
+  }
+  let merged = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const rec = row && row.payload;
+    if (!rec || !rec.matchKey || !rec.userId) continue;
+    const key = rec.matchKey + "|" + rec.userId;
+    if (pendingRecords.has(key)) continue;
+    const entry = { rec, firstFailedAt: Date.parse(row.created_at) || Date.now() };
+    try { outboxAppend(entry); } catch (e) { console.error("[records] file outbox append failed during mirror recovery (" + (e && e.message ? e.message : e) + ") — record held in memory and in the mirror"); }
+    pendingRecords.set(key, entry);
+    merged++;
+  }
+  if (merged) console.log("[records] recovered " + merged + " pending record(s) from the pending_records mirror");
+  return merged;
+}
+function deadLetterAppend(entry) {
+  const rec = entry.rec;
+  try {
+    fs.mkdirSync(path.dirname(DEADLETTER_PATH), { recursive: true });
+    const fd = fs.openSync(DEADLETTER_PATH, "a");
+    try {
+      fs.writeSync(fd, JSON.stringify({ rec, firstFailedAt: entry.firstFailedAt, deadLetteredAt: Date.now() }) + "\n");
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+  } catch (e) {
+    console.error("ERROR [records] DEAD-LETTER WRITE FAILED for match_key " + rec.matchKey + " (" + (e && e.message ? e.message : e) + ") — the record stays queued");
+    return false;
+  }
+  // The mirror row (if any) is deliberately KEPT, so even this record
+  // can still be recovered by a future boot once the provider is fixed.
+  console.error("ERROR [records] pending record DEAD-LETTERED (match_key " + rec.matchKey + ", user " + rec.userId + ") — undeliverable for over " + Math.round(RECORDS_DEADLETTER_MS / 86400000) + " days; moved to " + DEADLETTER_PATH + " for manual reconciliation (mirror row kept, nothing deleted)");
+  return true;
+}
+
 function enqueuePendingRecord(rec) {
   const key = rec.matchKey + "|" + rec.userId;
   if (pendingRecords.has(key)) return;
-  pendingRecords.set(key, { rec, firstFailedAt: Date.now() });
+  const entry = { rec, firstFailedAt: Date.now() };
+  // Durable BEFORE queued: the fsync'd file append comes first; only
+  // then does the record count as queued (a crash between the two loses
+  // nothing — the file is the record).
+  try { outboxAppend(entry); }
+  catch (e) { console.error("[records] file outbox append failed (" + (e && e.message ? e.message : e) + ") — record held in memory and mirrored only"); }
+  pendingRecords.set(key, entry);
   console.log("[records] record queued for retry (match_key " + rec.matchKey + ", user " + rec.userId + ") — pending queue depth: " + pendingRecords.size);
+  mirrorUpsert(rec);
 }
 
 // Pending-queue flusher: keeps retrying queued records with the same
-// match keys until the provider recovers. An entry the provider answers
-// definitively (missing/fatal) or that stays undeliverable past
-// RECORDS_MAX_PENDING_MS (~2h) is dropped with a loud log so it can be
-// reconciled by hand — it is never silently forgotten.
+// match keys until the provider recovers. NO outcome except a confirmed
+// delivery removes an entry before its time: a 404 (STEP 5 missing —
+// the function may appear later) and a definitive 4xx alike leave the
+// entry queued. Only an entry undeliverable past
+// RECORDS_DEADLETTER_MS (7 days) leaves the queue — into the
+// dead-letter file, loudly, never into oblivion.
 setInterval(async () => {
   if (!pendingRecords.size) return;
   const now = Date.now();
@@ -390,16 +544,28 @@ setInterval(async () => {
     const outcome = await callRecordMatchOnce(entry.rec);
     if (outcome === "ok") {
       pendingRecords.delete(key);
+      outboxRewriteQuiet();
+      mirrorDelete(entry.rec);
       console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
-    } else if (outcome === "missing" || outcome === "fatal") {
-      pendingRecords.delete(key);
-      console.error("[records] pending record DROPPED (match_key " + entry.rec.matchKey + ", user " + entry.rec.userId + ") — provider answered " + outcome + "; reconcile manually");
-    } else if (now - entry.firstFailedAt > RECORDS_MAX_PENDING_MS) {
-      pendingRecords.delete(key);
-      console.error("[records] pending record LOST (match_key " + entry.rec.matchKey + ", user " + entry.rec.userId + ") — undeliverable for over " + Math.round(RECORDS_MAX_PENDING_MS / 60000) + " minutes; reconcile manually");
+    } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
+      if (deadLetterAppend(entry)) {
+        pendingRecords.delete(key);
+        outboxRewriteQuiet();
+      }
     }
   }
 }, RECORDS_FLUSH_MS).unref?.();
+
+// Readiness gate (server v21): while record_match is known to be
+// missing, a NEW online match must not start — its results could not be
+// recorded, and silently playing unrecorded ranked matches is worse
+// than a short wait. Matches already in progress are never interrupted;
+// their records queue durably above. Room creation, joining and lobbies
+// are unaffected.
+const RECORDS_GATE_MESSAGE = "السيرفر بيتصلّح دلوقتي — تسجيل النتائج واقف مؤقتاً، جرّب كمان شوية";
+function matchStartBlocked() {
+  return TRUSTED_RECORDS && recordsDegraded;
+}
 
 // Boot probe: POST a sentinel record whose p_result is invalid. The
 // function validates the result BEFORE any write, so the sentinel fails
@@ -423,14 +589,32 @@ async function probeRecordMatch() {
     let code = null;
     try { const j = JSON.parse(await r.text()); code = j && j.code; } catch { /* non-JSON body */ }
     if (r.status === 404 || code === "PGRST202") {
-      recordsDegraded = true;
-      recordsMigrationError("record_match function is missing at boot (HTTP 404) — match records will NOT be written until it exists");
+      if (!recordsDegraded) {
+        recordsDegraded = true;
+        recordsMigrationError("record_match function is missing at boot (HTTP 404) — match records will NOT be written until it exists");
+      }
+    } else if (r.status === 400 && code === "P0001") {
+      // Definitive presence: the function's OWN validation answered
+      // (P0001 'invalid result'). Any other status (e.g. a 503 while the
+      // database is down) proves nothing either way and leaves the flag
+      // untouched.
+      if (recordsDegraded) {
+        recordsDegraded = false;
+        console.log("[records] record_match reachable again (probe) — records state ok");
+      }
     }
   } catch (e) {
     console.warn("[records] boot probe could not reach the records provider (" + (e && e.message ? e.message : e) + ") — state settles on the first record call");
   }
 }
-if (TRUSTED_RECORDS) probeRecordMatch();
+if (TRUSTED_RECORDS) {
+  loadOutboxFromDisk();
+  probeRecordMatch();
+  recoverPendingRecords();
+  // While degraded, re-probe periodically so the readiness gate lifts
+  // by itself once STEP 5 lands — no restart, no manual step.
+  setInterval(() => { if (recordsDegraded) probeRecordMatch(); }, RECORDS_REPROBE_MS).unref?.();
+}
 
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
   try {
@@ -469,6 +653,12 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
       const outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS);
       if (outcome === "retry") {
         console.error("[records] record_match unreachable after " + RECORD_MAX_ATTEMPTS + " attempts for " + s.userId + " — record queued for retry");
+        enqueuePendingRecord(rec);
+      } else if (outcome === "missing") {
+        // STEP 5 missing: the record is NOT written and NOT dropped —
+        // it queues durably until the function appears (V90-02), and
+        // the readiness gate stops new matches from starting meanwhile.
+        console.error("[records] record_match missing for " + s.userId + " — record queued durably until STEP 5 lands");
         enqueuePendingRecord(rec);
       }
       return;
@@ -774,8 +964,9 @@ const server = http.createServer((req, res) => {
     // used to advertise exactly how many rooms exist to probe. Server v20
     // adds the trusted-records state (STEP 5): "records:ok" normally, or
     // the DEGRADED marker while record_match is known to be missing.
+    // Server v21 appends the durable pending-queue depth ("pending:N").
     res.end("Khasrana server OK v" + SERVER_VERSION + (TRUSTED_RECORDS
-      ? (recordsDegraded ? " records:DEGRADED (STEP 5 migration missing)" : " records:ok")
+      ? (recordsDegraded ? " records:DEGRADED (STEP 5 migration missing)" : " records:ok") + " pending:" + pendingRecords.size
       : ""));
   } else { res.writeHead(404); res.end(); }
 });
@@ -1067,6 +1258,14 @@ wss.on("connection", (ws, req) => {
     if (m.t === "start") {
       if (room.phase !== "lobby") return;
       if (seat !== room.hostSeat) return err("صاحب الغرفة بس هو اللي يقدر يبدأ.", "not-host");
+      // Readiness gate (server v21): while record_match is missing the
+      // match's results could not be recorded — refuse the START (the
+      // room stays in the lobby and can start the moment the gate
+      // lifts) instead of playing an unrecorded ranked match.
+      if (matchStartBlocked()) {
+        console.log("[records] match start refused in room " + room.code + " — records degraded (STEP 5 missing)");
+        return err(RECORDS_GATE_MESSAGE, "records-down");
+      }
       if (!room.seats.every((s) => s.name)) {
         if (m.bots === true) {
           const humans = room.seats.filter((s) => s.name && !s.bot).length;
@@ -1119,6 +1318,12 @@ wss.on("connection", (ws, req) => {
 
     if (m.t === "newMatch") {
       if (room.phase !== "matchOver") return;
+      // Readiness gate (server v21): same rule as the lobby start — a
+      // rematch is a new match, and its results must be recordable.
+      if (matchStartBlocked()) {
+        console.log("[records] rematch refused in room " + room.code + " — records degraded (STEP 5 missing)");
+        return err(RECORDS_GATE_MESSAGE, "records-down");
+      }
       startMatch(room);
       return;
     }
@@ -1206,4 +1411,9 @@ module.exports = {
   pendingRecordsCount: () => pendingRecords.size,
   sweepNow: sweepLifecycle,
   _internals: { rooms, tokenCache, joinFailures, pendingRecords },
+  // Server v21 test hooks: the boot probe and the mirror recovery (so a
+  // suite can re-run them on demand), the readiness-gate predicate and
+  // its refusal message, and the durable-queue paths.
+  probeRecordMatch, recoverPendingRecords, matchStartBlocked, RECORDS_GATE_MESSAGE,
+  OUTBOX_PATH, DEADLETTER_PATH,
 };
