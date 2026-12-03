@@ -25,6 +25,8 @@ const path = require("path");
 const SERVICE_KEY = "service-test-key";
 const PLAYER_TOKEN_A = "player-token-a";
 const PLAYER_TOKEN_B = "player-token-b";
+const PLAYER_TOKEN_C = "player-token-c-1234567890";   // v24 rescue case: validates to user-c
+const PLAYER_TOKEN_BAD = "player-token-bad-1234567890"; // v24 rescue case: never validates
 
 let passed = 0, failed = 0;
 function check(name, cond, extra) {
@@ -90,6 +92,12 @@ const stub = http.createServer((req, res) => {
         if (body && body.user_id) statsStore.set(body.user_id, body);
         return json(201, [body]);
       }
+    }
+    if (url.pathname === "/auth/v1/user") {
+      // Server v24: token validation endpoint for the binding-rescue cases.
+      const bearer = (req.headers.authorization || "").replace(/^Bearer /, "");
+      if (bearer === PLAYER_TOKEN_C) return json(200, { id: "user-c" });
+      return json(401, { message: "invalid token" });
     }
     return json(404, { message: "not found" });
   });
@@ -210,6 +218,28 @@ function fakeRoom() {
   check("fallback: matches insert uses the player token", fbMatches.length === 1 && authOf(fbMatches[0]) === "Bearer player-token-fb");
   check("fallback: no ranked_stats call with the player token", fbStats.length === 0);
   check("fallback: no RPC call with the player token", fbRpc.length === 0);
+
+  // --- 7. Server v24: match-end binding rescue (v93 retest nit 2) ---
+  // A seat that reached match end with a token but NO bound account used
+  // to be skipped silently. Now the validation is retried once at record
+  // time: a valid token binds the seat and the record lands; an invalid
+  // token records nothing and does not throw.
+  const room2 = { code: "TEST", seats: [
+    { name: "C", userId: null, authToken: PLAYER_TOKEN_C, memberId: "mc", avatar: null },
+    { name: "D", userId: null, authToken: PLAYER_TOKEN_BAD, memberId: "md", avatar: null },
+  ] };
+  mark = requests.length;
+  await recordMatchForSeat(room2, 0, [10, 50], 0);
+  check("rescue: unbound seat with a valid token is bound at match end", room2.seats[0].userId === "user-c", "userId=" + room2.seats[0].userId);
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
+  check("rescue: the rescued seat's record is delivered", rec.some((r) => r.body && r.body.p_user_id === "user-c"), "calls=" + rec.length);
+  const cRow = statsStore.get("user-c");
+  check("rescue: stats landed for user-c (played 1, wins 1)", !!cRow && cRow.played === 1 && cRow.wins === 1, JSON.stringify(cRow));
+  mark = requests.length;
+  await recordMatchForSeat(room2, 1, [10, 50], 0); // must not throw
+  check("rescue: invalid-token seat stays unbound", !room2.seats[1].userId, "userId=" + room2.seats[1].userId);
+  rec = requestsSince(mark, "/rest/v1/rpc/record_match").filter((r) => r.method === "POST" && !(r.body && r.body.p_match_key === "__probe__"));
+  check("rescue: NO record attempted for the invalid-token seat", rec.length === 0, "calls=" + rec.length);
 
   stub.close();
   console.log("\n" + passed + " passed, " + failed + " failed");

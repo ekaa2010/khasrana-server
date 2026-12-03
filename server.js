@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 23;
+const SERVER_VERSION = 24;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -173,8 +173,9 @@ function attachAuth(room, idx, m) {
     // check could stamp the previous occupant's account onto a new one.
     const mid = s.memberId;
     validateToken(s.authToken).then((uid) => {
+      if (!uid) { console.warn("[auth] token validation failed — seat stays unbound (room " + room.code + " seat " + idx + ")"); return; }
       const cur = room.seats[idx];
-      if (!uid || !cur || cur.memberId !== mid) return;
+      if (!cur || cur.memberId !== mid) return;
       cur.userId = uid;
       if (room.phase === "lobby") broadcastLobby(room); else if (room.state) broadcast(room);
     });
@@ -787,7 +788,25 @@ if (TRUSTED_RECORDS) {
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
   try {
     const s = room.seats[seatIdx];
-    if (!s || !s.userId) return;
+    if (!s) return;
+    if (!s.userId && s.authToken) {
+      // Server v24 (v93 retest nit 2): a seat whose account binding failed
+      // silently at join time (e.g. a stale restored-session token) used
+      // to lose its record without a trace. Retry the validation once
+      // here, at match end, with the freshest token the seat presented —
+      // and if it still fails, say so loudly instead of skipping quietly.
+      const mid = s.memberId;
+      const uid = await validateToken(s.authToken);
+      const cur = room.seats[seatIdx];
+      if (uid && cur && cur.memberId === mid) {
+        cur.userId = uid;
+        console.log("[records] seat binding rescued at match end (room " + room.code + " seat " + seatIdx + ")");
+      }
+    }
+    if (!s.userId) {
+      if (s.authToken) console.error("[records] seat SKIPPED — token present but account unbound (room " + room.code + " seat " + seatIdx + ", name " + (s.name || "?") + ")");
+      return;
+    }
     // With trusted records the server writes with the service key, so the
     // player's own (possibly stale) token is no longer needed; without it
     // the old player-token path still needs the token.
@@ -1484,8 +1503,9 @@ wss.on("connection", (ws, req) => {
           s.authToken = String(m.authToken).slice(0, 2000);
           const mid = s.memberId;
           validateToken(s.authToken).then((uid) => {
+            if (!uid) { console.warn("[auth] token validation failed on play — seat stays unbound (room " + room.code + " seat " + seat + ")"); return; }
             const cur = room.seats[seat];
-            if (uid && cur && cur.memberId === mid) cur.userId = uid;
+            if (cur && cur.memberId === mid) cur.userId = uid;
           });
         }
       }
