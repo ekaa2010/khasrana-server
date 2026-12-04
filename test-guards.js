@@ -92,7 +92,7 @@ function waitClose(ws, timeoutMs) {
     // Server up?
     let health = null;
     for (let i = 0; i < 40 && !health; i++) { health = await getHealth(); if (!health) await sleep(150); }
-    check("health: 200 with the v23 banner", !!health && health.status === 200 && health.body.startsWith("Khasrana server OK v25"), JSON.stringify(health));
+    check("health: 200 with the v23 banner", !!health && health.status === 200 && health.body.startsWith("Khasrana server OK v26"), JSON.stringify(health));
 
     // --- Chat length cap (pre-existing guard, re-verified) ---
     const a = await connect();

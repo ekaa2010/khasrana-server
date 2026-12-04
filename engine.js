@@ -219,6 +219,144 @@ function dealOpeningFloor(state) {
   }
 }
 
+// ==== Deal fairness validation layer (to be inserted into engine.js) ====
+// Caps for every 4-card hand, on the opening deal and every redeal:
+//   at most 2 Jacks, at most 2 cards of the same rank, at most 3 face cards.
+// Repair never re-deals a hand and never touches the floor: excess cards are
+// swapped with the undealt stock (then, if the stock cannot help, with a
+// non-violating card from another hand); the last resort is a reshuffle of
+// exactly the pooled hand+stock cards for that deal. The 52-card deck
+// composition is therefore unchanged by construction.
+
+function handFairnessScore(hand) {
+  let jacks = 0, faces = 0;
+  const byRank = {};
+  for (let i = 0; i < hand.length; i++) {
+    const c = hand[i];
+    if (c.rank === "J") jacks++;
+    if (c.value === null) faces++;
+    byRank[c.rank] = (byRank[c.rank] || 0) + 1;
+  }
+  let score = Math.max(0, jacks - 2) + Math.max(0, faces - 3);
+  for (const r in byRank) score += Math.max(0, byRank[r] - 2);
+  return score;
+}
+
+function isFairHand(hand) { return handFairnessScore(hand) === 0; }
+
+// Indexes of the cards in `hand` that contribute to its unfairness:
+// a Jack while jacks > 2, a card of a rank held more than twice, or a face
+// card while faces > 3. A card may qualify for several reasons at once.
+function excessCardIndexes(hand) {
+  let jacks = 0, faces = 0;
+  const byRank = {};
+  for (let i = 0; i < hand.length; i++) {
+    const c = hand[i];
+    if (c.rank === "J") jacks++;
+    if (c.value === null) faces++;
+    byRank[c.rank] = (byRank[c.rank] || 0) + 1;
+  }
+  const out = [];
+  for (let i = 0; i < hand.length; i++) {
+    const c = hand[i];
+    if ((c.rank === "J" && jacks > 2) || byRank[c.rank] > 2 || (c.value === null && faces > 3)) out.push(i);
+  }
+  return out;
+}
+
+// Try to repair one hand by swapping its excess cards with stock cards.
+// A swap is accepted only when it strictly lowers the hand's fairness
+// score, so this always terminates. Returns true when the hand is fair.
+function repairHandFromStock(hand, stock) {
+  let guard = 0;
+  while (!isFairHand(hand) && stock.length && guard++ < 24) {
+    const excess = excessCardIndexes(hand);
+    if (!excess.length) break;
+    const hi = excess[randBelow(excess.length)];
+    const before = handFairnessScore(hand);
+    let bestDi = -1, bestScore = before;
+    // scan the whole stock in a random order for the best swap-in
+    const order = stock.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) { const j = randBelow(i + 1); const t = order[i]; order[i] = order[j]; order[j] = t; }
+    for (let k = 0; k < order.length; k++) {
+      const di = order[k];
+      const old = hand[hi]; hand[hi] = stock[di];
+      const s = handFairnessScore(hand);
+      hand[hi] = old;
+      if (s < bestScore) { bestScore = s; bestDi = di; if (s === 0) break; }
+    }
+    if (bestDi < 0) break; // no stock card improves this hand
+    const t = hand[hi]; hand[hi] = stock[bestDi]; stock[bestDi] = t;
+  }
+  return isFairHand(hand);
+}
+
+// Cross-hand repair: swap an excess card of hand A with a card of hand B
+// when that strictly lowers A's score without raising B's.
+function repairHandFromHands(hand, others) {
+  let guard = 0;
+  while (!isFairHand(hand) && guard++ < 24) {
+    const excess = excessCardIndexes(hand);
+    if (!excess.length) break;
+    const beforeA = handFairnessScore(hand);
+    let move = null;
+    for (let ei = 0; ei < excess.length && !move; ei++) {
+      const hi = excess[ei];
+      for (let oi = 0; oi < others.length && !move; oi++) {
+        const other = others[oi];
+        if (other === hand) continue;
+        const beforeB = handFairnessScore(other);
+        for (let bi = 0; bi < other.length; bi++) {
+          const t = hand[hi]; hand[hi] = other[bi]; other[bi] = t;
+          const ok = handFairnessScore(hand) < beforeA && handFairnessScore(other) <= beforeB;
+          if (ok) { move = true; break; }
+          const u = hand[hi]; hand[hi] = other[bi]; other[bi] = u; // swap back
+        }
+      }
+    }
+    if (!move) break;
+  }
+  return isFairHand(hand);
+}
+
+// Validate (and repair) every hand of the deal that just happened.
+// state.deck is the undealt stock for this deal.
+function validateDeal(state) {
+  const hands = state.players.map((p) => p.hand);
+  let allFair = true;
+  for (let i = 0; i < hands.length; i++) {
+    if (!isFairHand(hands[i]) && !repairHandFromStock(hands[i], state.deck)) allFair = false;
+  }
+  if (!allFair) {
+    for (let i = 0; i < hands.length; i++) {
+      if (!isFairHand(hands[i])) repairHandFromHands(hands[i], hands);
+    }
+  }
+  if (hands.every(isFairHand)) return;
+  // Last resort: reshuffle exactly the pooled hand+stock cards of this
+  // deal and re-deal them in the same round-robin pattern. The multiset
+  // of cards in play is unchanged, so the deck composition cannot drift.
+  let best = null, bestScore = Infinity;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const pool = [];
+    for (let i = 0; i < hands.length; i++) for (let k = 0; k < hands[i].length; k++) pool.push(hands[i][k]);
+    for (let k = 0; k < state.deck.length; k++) pool.push(state.deck[k]);
+    shuffle(pool);
+    const trial = hands.map(() => []);
+    const per = hands[0].length;
+    for (let r = 0; r < per; r++)
+      for (let i = 0; i < trial.length; i++) trial[i].push(pool.pop());
+    let score = 0;
+    for (let i = 0; i < trial.length; i++) score += handFairnessScore(trial[i]);
+    if (score < bestScore) { bestScore = score; best = { trial, rest: pool }; }
+    if (score === 0) break;
+  }
+  if (best) {
+    for (let i = 0; i < hands.length; i++) state.players[i].hand = best.trial[i];
+    state.deck = best.rest;
+  }
+}
+
 function dealHands(state) {
   // A deal is all-or-nothing: exactly 4 cards to EVERY player, or no deal
   // at all. The old partial deal is what froze matches after a carried
@@ -233,6 +371,7 @@ function dealHands(state) {
   for (let r = 0; r < 4; r++)
     for (let i = 0; i < state.players.length; i++)
       state.players[i].hand.push(state.deck.pop());
+  validateDeal(state);
   return true;
 }
 
@@ -428,5 +567,5 @@ module.exports = {
   RANKS, makeDeck, shuffle, isJack, isKomi, isSweeper, forcedCards, isBasraAble,
   komiTrapActive, newMatch, startRound, resolvePlay, finishRound,
   suggestCapture, canBurnSweeper, partitionable, sweepValues,
-  dealHands, maybeRedeal,
+  dealHands, maybeRedeal, isFairHand, handFairnessScore, validateDeal,
 };
