@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 26;
+const SERVER_VERSION = 27;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -788,10 +788,18 @@ if (TRUSTED_RECORDS) {
   setInterval(() => { if (recordsDegraded) probeRecordMatch(); }, RECORDS_REPROBE_MS).unref?.();
 }
 
-async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
+async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, recOpts) {
   try {
     const s = room.seats[seatIdx];
     if (!s) return;
+    // Server v27 (departure rule): a seat that walked out below the
+    // 75% mark is not recorded at all — no match row, no ranked change,
+    // nothing enters the durable queue. The skip is decided by the
+    // recording plan (recordingPlan below) before this call is made.
+    if (recOpts && recOpts.skip) {
+      console.log("[records] seat " + seatIdx + " in room " + (room.code || "?") + " departed below the 75% mark — match not recorded for them (v27)");
+      return;
+    }
     if (!s.userId && s.authToken) {
       // Server v24 (v93 retest nit 2): a seat whose account binding failed
       // silently at join time (e.g. a stale restored-session token) used
@@ -824,9 +832,18 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey) {
     // seats sitting on that minimum drew — a seat above it lost the match
     // (totals [50,50,100] record tie/tie/loss, not tie for all three).
     // winner_name stays null on any tie (audit T6).
+    // Server v27: when the recording plan drives the call, winnerSeat is
+    // the FINISHERS' winner (a departed seat is never passed as winner),
+    // the tie test uses the finishers' minimum (recOpts.tieMin), and a
+    // departed seat at/above the 75% mark is forced to a loss
+    // (recOpts.forceResult) whatever its final total says.
     let result;
-    if (winnerSeat >= 0) result = seatIdx === winnerSeat ? "win" : "loss";
-    else result = totals[seatIdx] === Math.min(...totals) ? "tie" : "loss";
+    if (recOpts && recOpts.forceResult) result = recOpts.forceResult;
+    else if (winnerSeat >= 0) result = seatIdx === winnerSeat ? "win" : "loss";
+    else {
+      const tieMin = recOpts && typeof recOpts.tieMin === "number" ? recOpts.tieMin : Math.min(...totals);
+      result = totals[seatIdx] === tieMin ? "tie" : "loss";
+    }
     const winnerName = winnerSeat >= 0 && room.seats[winnerSeat] ? room.seats[winnerSeat].name : null;
 
     if (TRUSTED_RECORDS) {
@@ -940,6 +957,22 @@ function startMatch(room) {
   room.rematch = null;
   room.state = engine.newMatch(room.seats.map((s) => s.name), room.target);
   room.recorded = false;
+  // Server v27: departure state is per-match — reset it for the new
+  // match. Two seat shapes carry a ruling in with them:
+  //  - a seat that enters already converted to a bot (it walked out of
+  //    the previous match and its rejoin token died) is a bot from the
+  //    start here: never recorded — marked departed at progress 0 so
+  //    the recording plan skips it like any sub-threshold departure;
+  //  - a human seat that is away before the first card (dropped in the
+  //    lobby, still inside its grace) is unmanned from minute zero:
+  //    its departure progress is 0, and a rejoin clears it as usual.
+  room.seats.forEach((s) => {
+    if (!s) return;
+    s.departed = false;
+    s.departedProgress = null;
+    if (s.bot && s.userId) { s.departed = true; s.departedProgress = 0; }
+    else if (s.name && !s.bot && !s.connected) s.departedProgress = 0;
+  });
   room.matchKey = null;
   room.summary = null;
   room.lastEvent = null;
@@ -997,6 +1030,68 @@ function armRematchTimer(room) {
   room.rematchTimer.unref?.();
 }
 
+// ---- Departure recording rule (server v27) ----
+// Rashed's ruling (2026-12-04): a player who leaves an online match —
+// explicit leave or a dropped connection, the cause makes no
+// difference — and does not come back before the recovery grace runs
+// out is judged by how far the match had gone when his seat FIRST
+// became unmanned (seat.departedProgress, stamped in markDisconnected
+// from the board's last completed scoring):
+//   progress < 75% of the target → the match is NOT recorded for him
+//     at all: no match row, no ranked increment;
+//   progress >= 75% → the match IS recorded for him as a LOSS,
+//     whatever the computer made of his seat afterwards.
+// Everyone else records normally — with one change: the recorded
+// winner is chosen among the FINISHER seats only (never-departed
+// seats, including anyone still inside their grace when the match
+// ended and anyone who came back in time). A departed seat can no
+// longer be the recorded winner, and winner_name names the finisher
+// winner (null on a finisher tie). The players list in every row
+// still shows all seats' names and final scores.
+const DEPARTURE_LOSS_THRESHOLD = 0.75;
+
+// Match progress in [0,1]: the highest seat total on the board over
+// the match target, from the engine state's current totals (the last
+// completed scoring — totals only move at round end).
+function matchProgress(room) {
+  if (!room || !room.state || !Array.isArray(room.state.players) || !room.state.players.length) return 0;
+  const target = room.state.target || room.target || 100;
+  if (!(target > 0)) return 0;
+  const hi = Math.max.apply(null, room.state.players.map((p) => p.total || 0));
+  return Math.min(1, Math.max(0, hi / target));
+}
+
+// The per-seat recording plan for a finished match: the finishers'
+// winner seat (-2 = tie at the finishers' minimum) plus, per seat,
+// the recOpts recordMatchForSeat consumes ({skip} for a sub-threshold
+// departure, {forceResult:"loss"} at/above it, {tieMin} otherwise).
+function recordingPlan(room, totals) {
+  const fin = [];
+  room.seats.forEach((s, i) => { if (s && !s.departed) fin.push(i); });
+  let winnerSeat = -2, tieMin = null;
+  if (fin.length) {
+    tieMin = Math.min.apply(null, fin.map((i) => totals[i]));
+    const atMin = fin.filter((i) => totals[i] === tieMin);
+    if (atMin.length === 1) winnerSeat = atMin[0];
+  }
+  const perSeat = room.seats.map((s) => {
+    if (!s || !s.departed) return tieMin == null ? null : { tieMin };
+    const p = typeof s.departedProgress === "number" ? s.departedProgress : 0;
+    return p >= DEPARTURE_LOSS_THRESHOLD ? { forceResult: "loss", tieMin } : { skip: true };
+  });
+  return { winnerSeat, perSeat };
+}
+
+// Record a naturally finished match for every seat, per the plan.
+// Called only from applyPlay at matchOver (room.recorded guards the
+// once-only firing); a match that never completes records nothing.
+function recordFinishedMatch(room, totals) {
+  const plan = recordingPlan(room, totals);
+  for (let i = 0; i < room.seats.length; i++) {
+    recordMatchForSeat(room, i, totals, plan.winnerSeat, room.matchKey, plan.perSeat[i]);
+  }
+}
+
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
 function applyPlay(room, seat, cardId, picks) {
   const prevDeadline = room.turnDeadline;
@@ -1028,7 +1123,10 @@ function applyPlay(room, seat, cardId, picks) {
       // clients see it in the state/summary to dedupe their local records.
       room.matchKey = crypto.randomUUID();
       res.roundOver.matchKey = room.matchKey;
-      for (let i = 0; i < room.seats.length; i++) recordMatchForSeat(room, i, res.roundOver.totals, res.roundOver.winner, room.matchKey);
+      // Server v27: recording goes through the departure plan — the
+      // recorded winner is the finishers' winner, not the engine's
+      // (the engine's winner still drives the broadcast/summary).
+      recordFinishedMatch(room, res.roundOver.totals);
     }
   }
   syncTurn(room);
@@ -1056,6 +1154,9 @@ function clearGrace(seat) {
   if (!seat) return;
   if (seat.graceTimer) { clearTimeout(seat.graceTimer); seat.graceTimer = null; }
   seat.dcAt = null;
+  // Server v27: back in time — the departure stamp is wiped with the
+  // grace state, so a rejoined seat records as a plain finisher.
+  seat.departedProgress = null;
 }
 
 function markDisconnected(room, seatIdx) {
@@ -1064,6 +1165,12 @@ function markDisconnected(room, seatIdx) {
   s.connected = false;
   s.ws = null;
   if (!s.name || s.bot) return;
+  // Server v27: stamp how far the match had gone the FIRST time this
+  // seat became unmanned — an explicit leave and a dropped socket both
+  // land here, and the cause does not matter to the ruling. The stamp
+  // is first-wins for the whole absence; a rejoin clears it
+  // (clearGrace), so a later absence measures its own moment.
+  if (s.departedProgress == null && room.state) s.departedProgress = matchProgress(room);
   if (!s.dcAt) s.dcAt = Date.now();
   if (s.graceTimer) clearTimeout(s.graceTimer);
   s.graceTimer = setTimeout(() => {
@@ -1098,6 +1205,13 @@ function expireGrace(room, seatIdx) {
       fixHostAfterDeparture(room, seatIdx);
       broadcastLobby(room);
     } else {
+      // Server v27: the grace ran out mid-match — the seat is DEPARTED
+      // for recording purposes. If it became unmanned before this match
+      // existed (a lobby drop whose match started while the player was
+      // away, and startMatch did not already stamp it), the progress
+      // stamp falls due now, from the board as it stands.
+      if (s.departedProgress == null && room.state) s.departedProgress = matchProgress(room);
+      s.departed = true;
       s.bot = true;
       s.token = null; // the seat is a bot now: the old token no longer rejoins
       s.connected = true; // bot seats report connected, like start-filled bots
@@ -1715,4 +1829,10 @@ module.exports = {
   // flag, visible via _internals.pendingRecords.)
   probeRecordMatch, recoverPendingRecords, matchStartBlocked, RECORDS_GATE_MESSAGE,
   OUTBOX_PATH, DEADLETTER_PATH,
+  // Server v27 test hooks: the departure recording rule — the progress
+  // measure, the per-seat recording plan, the match-end recording entry
+  // point, and the seat lifecycle functions that stamp/clear/convert a
+  // departure (disconnect, grace expiry, rejoin).
+  matchProgress, recordingPlan, recordFinishedMatch, DEPARTURE_LOSS_THRESHOLD,
+  markDisconnected, expireGrace, clearGrace, startMatch,
 };
