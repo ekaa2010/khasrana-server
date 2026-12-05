@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 27;
+const SERVER_VERSION = 28;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -412,6 +412,7 @@ async function callRecordMatchOnce(rec) {
   try {
     r = await fetch(SB_URL + "/rest/v1/rpc/record_match", {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY, "Content-Type": "application/json" },
       body: JSON.stringify({
         p_match_key: rec.matchKey, p_user_id: rec.userId, p_result: rec.result,
@@ -422,6 +423,12 @@ async function callRecordMatchOnce(rec) {
     return { outcome: "retry", retryAfterMs: 0 };
   }
   if (r.ok) {
+    // Headers alone do not acknowledge a committed result: a dropped
+    // response body must be retried with the original idempotency key.
+    try {
+      const status = await r.json();
+      if (status !== "recorded" && status !== "duplicate") return { outcome: "retry", retryAfterMs: 0 };
+    } catch { return { outcome: "retry", retryAfterMs: 0 }; }
     if (recordsDegraded) {
       recordsDegraded = false;
       console.log("[records] record_match reachable again — records state ok");
@@ -536,6 +543,7 @@ async function mirrorUpsert(rec) {
   try {
     const r = await fetch(SB_URL + "/rest/v1/pending_records?on_conflict=match_key,user_id", {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: serviceHeaders({ "Content-Type": "application/json", Prefer: "resolution=ignore-duplicates" }),
       body: JSON.stringify({ match_key: rec.matchKey, user_id: rec.userId, payload: rec }),
     });
@@ -546,6 +554,7 @@ async function mirrorDelete(rec) {
   try {
     await fetch(SB_URL + "/rest/v1/pending_records?match_key=eq." + encodeURIComponent(rec.matchKey) + "&user_id=eq." + encodeURIComponent(rec.userId), {
       method: "DELETE",
+      signal: AbortSignal.timeout(15000),
       headers: serviceHeaders(),
     });
   } catch { /* a stale mirror row is re-delivered idempotently on the next boot, never double-counted */ }
@@ -558,7 +567,7 @@ async function mirrorDelete(rec) {
 let mirrorRecoveryTimer = null;
 let mirrorRecoveryDelayMs = RECORDS_RECOVERY_MS;
 function scheduleMirrorRecovery() {
-  if (!TRUSTED_RECORDS || mirrorRecoveryTimer) return;
+  if (!TRUSTED_RECORDS || recordWorkersStopped || mirrorRecoveryTimer) return;
   const delay = mirrorRecoveryDelayMs;
   mirrorRecoveryDelayMs = Math.min(mirrorRecoveryDelayMs * 2, 5 * 60 * 1000);
   mirrorRecoveryTimer = setTimeout(async () => {
@@ -580,7 +589,7 @@ function scheduleMirrorRecovery() {
 // backlog. A failed read (any page) schedules a retry via
 // scheduleMirrorRecovery and returns whatever was merged so far.
 async function recoverPendingRecords() {
-  if (!TRUSTED_RECORDS) return 0;
+  if (!TRUSTED_RECORDS || recordWorkersStopped) return 0;
   let merged = 0;
   let offset = 0;
   let pageSize = MIRROR_PAGE_SIZE;
@@ -601,6 +610,7 @@ async function recoverPendingRecords() {
     }
     const page = Array.isArray(rows) ? rows : [];
     for (const row of page) {
+      if (recordWorkersStopped) return merged;
       const rec = row && row.payload;
       if (!rec || !rec.matchKey || !rec.userId) continue;
       const key = rec.matchKey + "|" + rec.userId;
@@ -651,16 +661,16 @@ function deadLetterAppend(entry, reason) {
 // Queue exits (server v22). An entry can be touched concurrently — it
 // sits in the queue from BEFORE its first delivery attempt, so the
 // immediate attempt loop and the flusher may both reach an exit for it.
-// The identity check makes the exit single-winner: whoever finds the
-// entry still queued under its key owns the exit; the loser no-ops.
-// record_match idempotency makes the overlapping attempts themselves
-// safe; these guards keep the bookkeeping (file rewrite, mirror
-// delete, dead-letter append) from running twice.
-function removePendingRecord(key, entry) {
+// v28 additionally serializes per-key delivery; the identity check
+// remains defense in depth for queue exits and stale recovery rows.
+async function removePendingRecord(key, entry) {
+  if (pendingRecords.get(key) !== entry) return false;
+  // Keep the entry (and its lease) until mirror cleanup has completed.
+  // The RPC has committed, so a crash during cleanup is safe to retry.
+  await mirrorDelete(entry.rec);
   if (pendingRecords.get(key) !== entry) return false;
   pendingRecords.delete(key);
   outboxRewriteQuiet();
-  mirrorDelete(entry.rec);
   return true;
 }
 function deadLetterEntry(key, entry, reason) {
@@ -680,8 +690,8 @@ function deadLetterEntry(key, entry, reason) {
 async function enqueuePendingRecord(rec) {
   const key = rec.matchKey + "|" + rec.userId;
   const existing = pendingRecords.get(key);
-  if (existing) return existing;
-  const entry = { rec, firstFailedAt: Date.now(), mirrored: false };
+  if (existing) return null; // existing in-flight / queued record owns delivery
+  const entry = { rec, firstFailedAt: Date.now(), mirrored: false, inFlight: true };
   // Durable BEFORE queued: the fsync'd file append comes first; only
   // then does the record count as queued (a crash between the two loses
   // nothing — the file is the record).
@@ -707,24 +717,38 @@ async function enqueuePendingRecord(rec) {
 // any entry the mirror does not hold yet is re-upserted here, tick
 // after tick, until it lands, so a mirror failure at enqueue time
 // heals itself while the record waits for the RPC.
-setInterval(async () => {
-  if (!pendingRecords.size) return;
-  const now = Date.now();
-  for (const [key, entry] of Array.from(pendingRecords)) {
-    if (pendingRecords.get(key) !== entry) continue; // an exit elsewhere already handled it
-    if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
-    const { outcome } = await callRecordMatchOnce(entry.rec);
-    if (outcome === "ok") {
-      if (removePendingRecord(key, entry)) {
-        console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
+// v28: a single worker per key, including the immediate retry loop.
+// Never bypass a provider's Retry-After with an overlapping timer tick.
+let recordWorkersStopped = false;
+let recordFlushTask = null;
+const recordFlushTimer = setInterval(() => {
+  if (recordWorkersStopped || recordFlushTask || !pendingRecords.size) return;
+  recordFlushTask = (async () => {
+    for (const [key, entry] of Array.from(pendingRecords)) {
+      if (recordWorkersStopped) break;
+      if (pendingRecords.get(key) !== entry || entry.inFlight || (entry.nextAttemptAt || 0) > Date.now()) continue;
+      entry.inFlight = true;
+      try {
+        if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
+        const { outcome, retryAfterMs } = await callRecordMatchOnce(entry.rec);
+        if (outcome === "ok") {
+          if (await removePendingRecord(key, entry)) {
+            console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
+          }
+        } else if (outcome === "fatal") {
+          deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
+        } else if (Date.now() - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
+          deadLetterEntry(key, entry, null);
+        } else {
+          entry.nextAttemptAt = Date.now() + Math.max(RECORDS_FLUSH_MS, Math.min(retryAfterMs || 0, RECORDS_RETRY_AFTER_CAP_MS));
+        }
+      } finally {
+        entry.inFlight = false;
       }
-    } else if (outcome === "fatal") {
-      deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
-    } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
-      deadLetterEntry(key, entry, null);
     }
-  }
-}, RECORDS_FLUSH_MS).unref?.();
+  })().catch(e => console.error("[records] queue flush failed:", e.message)).finally(() => { recordFlushTask = null; });
+}, RECORDS_FLUSH_MS);
+recordFlushTimer.unref?.();
 
 // Readiness gate (server v21): while record_match is known to be
 // missing, a NEW online match must not start — its results could not be
@@ -750,6 +774,7 @@ async function probeRecordMatch() {
   try {
     const r = await fetch(SB_URL + "/rest/v1/rpc/record_match", {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: { apikey: SB_SERVICE_KEY, Authorization: "Bearer " + SB_SERVICE_KEY, "Content-Type": "application/json" },
       body: JSON.stringify({
         p_match_key: "__probe__", p_user_id: "00000000-0000-0000-0000-000000000000", p_result: "__probe__",
@@ -777,6 +802,7 @@ async function probeRecordMatch() {
     console.warn("[records] boot probe could not reach the records provider (" + (e && e.message ? e.message : e) + ") — state settles on the first record call");
   }
 }
+let recordReprobeTimer = null;
 if (TRUSTED_RECORDS) {
   loadOutboxFromDisk();
   probeRecordMatch();
@@ -785,7 +811,8 @@ if (TRUSTED_RECORDS) {
   recoverPendingRecords();
   // While degraded, re-probe periodically so the readiness gate lifts
   // by itself once STEP 5 lands — no restart, no manual step.
-  setInterval(() => { if (recordsDegraded) probeRecordMatch(); }, RECORDS_REPROBE_MS).unref?.();
+  recordReprobeTimer = setInterval(() => { if (recordsDegraded) probeRecordMatch(); }, RECORDS_REPROBE_MS);
+  recordReprobeTimer.unref?.();
 }
 
 async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, recOpts) {
@@ -868,9 +895,11 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, r
       // or a missing function simply leaves it queued for the flusher.
       const key = rec.matchKey + "|" + rec.userId;
       const entry = await enqueuePendingRecord(rec);
+      if (!entry) return;
+      try {
       const outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS);
       if (outcome === "ok") {
-        removePendingRecord(key, entry);
+        await removePendingRecord(key, entry);
       } else if (outcome === "fatal") {
         // The provider definitively rejected this record: it moves to
         // the dead-letter file (loud ERROR, mirror row kept) instead of
@@ -884,6 +913,9 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, r
         // it queues durably until the function appears (V90-02), and
         // the readiness gate stops new matches from starting meanwhile.
         console.error("[records] record_match missing for " + s.userId + " — record queued durably until STEP 5 lands");
+      }
+      } finally {
+        entry.inFlight = false;
       }
       return;
     }
@@ -1811,7 +1843,18 @@ setInterval(() => {
 if (require.main === module) {
   server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
 }
+// Test-only shutdown: a simulated restart must stop the old worker.
+// Otherwise two module instances race against the same outbox/mock,
+// unlike an actual process termination.
+async function stopRecordWorkersForTest() {
+  recordWorkersStopped = true;
+  clearInterval(recordFlushTimer);
+  if (recordReprobeTimer) clearInterval(recordReprobeTimer);
+  if (mirrorRecoveryTimer) clearTimeout(mirrorRecoveryTimer);
+  if (recordFlushTask) await recordFlushTask;
+}
 module.exports = {
+  stopRecordWorkersForTest,
   recordMatchForSeat, publicState, SERVER_VERSION,
   // Server v25 test hooks: the rematch-consent state machine.
   rematchAsk, rematchAnswer, rematchNeeded, rematchMaybeStart,

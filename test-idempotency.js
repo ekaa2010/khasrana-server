@@ -216,7 +216,7 @@ function wsClient(port) {
   let recordMatchForSeat = srv.recordMatchForSeat;
   let publicState = srv.publicState;
 
-  check("exports: SERVER_VERSION is 27", srv.SERVER_VERSION === 27, "got " + srv.SERVER_VERSION);
+  check("exports: SERVER_VERSION is 28", srv.SERVER_VERSION === 28, "got " + srv.SERVER_VERSION);
   // Boot probe (production regression): PostgREST 404s a parameterless
   // GET on record_match even when the function exists, so the probe must
   // be a POST sentinel that fails inside the function's own validation.
@@ -273,6 +273,21 @@ function wsClient(port) {
     check("(par) parallel different keys: played = 2", s && s.played === 2 && s.wins === 2, JSON.stringify(s));
   }
 
+  // v28: duplicated same-key completion calls must not overlap.
+  {
+    const room = roomOf(["user-v28-duplicate", "user-other"]);
+    const k = randomUUID();
+    recordErrorOnce = 429;
+    recordRetryAfterOnce = "1";
+    await Promise.all([
+      recordMatchForSeat(room, 0, [10, 40], 0, k),
+      recordMatchForSeat(room, 0, [10, 40], 0, k),
+    ]);
+    check("(v28) concurrent same-key completion writes once", stats.get("user-v28-duplicate")?.played === 1);
+    check("(v28) duplicate completion cannot bypass Retry-After", recordCalls(k).length === 2, "calls=" + recordCalls(k).length);
+    check("(v28) concurrent duplicate leaves no pending row", srv.pendingRecordsCount() === 0);
+  }
+
   // --- (c) Persistent 503 → pending queue → recovery → flush → 1 row + played=1 ---
   {
     const room = roomOf(["user-down", "user-other"]);
@@ -307,6 +322,7 @@ function wsClient(port) {
     await until(() => mirror.has(k + "|user-restart"), 3000);
     check("(restart) the pending_records mirror holds the record", mirror.has(k + "|user-restart"));
     // Simulate the restart: a completely fresh module instance.
+    await srv.stopRecordWorkersForTest();
     delete require.cache[require.resolve("./server.js")];
     srv = require("./server.js");
     recordMatchForSeat = srv.recordMatchForSeat;
@@ -384,7 +400,7 @@ function wsClient(port) {
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) { body = await getHealth(18099); if (body && body.includes("records:DEGRADED")) break; await sleep(150); }
     check("(d2) health reports DEGRADED + pending depth while STEP 5 is missing",
-      !!body && body.includes("Khasrana server OK v27") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
+      !!body && body.includes("Khasrana server OK v28") && body.includes("records:DEGRADED (STEP 5 migration missing)") && body.includes("pending:0"),
       JSON.stringify(body));
     check("(d2) boot log names the STEP 5 migration", brokenErr.includes("STEP 5") && brokenErr.includes("missing at boot"), brokenErr.slice(0, 200));
     broken.kill();
@@ -395,7 +411,7 @@ function wsClient(port) {
     const t1 = Date.now();
     while (Date.now() - t1 < 8000) { body = await getHealth(18100); if (body && body.includes("records:ok")) break; await sleep(150); }
     check("(d2) health reports records:ok + pending depth against a healthy provider",
-      !!body && body.includes("Khasrana server OK v27") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
+      !!body && body.includes("Khasrana server OK v28") && body.includes("records:ok") && body.includes("pending:0") && !body.includes("DEGRADED"),
       JSON.stringify(body));
     healthy.kill();
   }
@@ -533,6 +549,7 @@ function wsClient(port) {
     await p; // all 5 attempts fail against the down provider
     check("(v22a) still queued after the attempts are exhausted", srv.pendingRecordsCount() === 1 && !stats.has("user-v22a"), "depth=" + srv.pendingRecordsCount());
     // "Kill" the process: a fresh module instance must find the record.
+    await srv.stopRecordWorkersForTest();
     delete require.cache[require.resolve("./server.js")];
     srv = require("./server.js");
     recordMatchForSeat = srv.recordMatchForSeat;
@@ -559,11 +576,7 @@ function wsClient(port) {
     const s = stats.get("user-v22b");
     check("(v22b) 429 retried: exactly 1 match row", rows.length === 1, "rows=" + rows.length);
     check("(v22b) 429 retried: played = 1", s && s.played === 1 && s.wins === 1, JSON.stringify(s));
-    // At least 2 attempts: the seat's own retry, plus the flusher may
-    // legitimately deliver first during the 1s Retry-After wait (the
-    // entry is queued from the start; record_match idempotency keeps
-    // the overlap exactly-once, as the row/stat checks above prove).
-    check("(v22b) the 429 was retried, not dropped (≥2 attempts)", recordCalls(k).length >= 2, "calls=" + recordCalls(k).length);
+    check("(v28) exclusive ownership: exactly 2 attempts, not a concurrent flush", recordCalls(k).length === 2, "calls=" + recordCalls(k).length);
     check("(v22b) Retry-After honoured (waited ~1s, not the 5ms backoff)", elapsed >= 900, "elapsed=" + elapsed + "ms");
     check("(v22b) nothing left queued", srv.pendingRecordsCount() === 0, "depth=" + srv.pendingRecordsCount());
   }
@@ -615,7 +628,8 @@ function wsClient(port) {
     check("(v22e) all 3 delivered exactly once",
       allIn && keys.every((k) => matchRows.filter((r) => r.match_key === k).length === 1) && users.every((u) => stats.get(u).played === 1),
       JSON.stringify(users.map((u) => stats.get(u))));
-    check("(v22e) mirror rows deleted after delivery", keys.every((k, i) => !mirror.has(k + "|" + users[i])));
+    const cleaned = await until(() => keys.every((k, i) => !mirror.has(k + "|" + users[i]) && !srv._internals.pendingRecords.has(k + "|" + users[i])), 8000);
+    check("(v22e) mirror rows deleted after delivery", cleaned);
   }
 
   // --- (v22c) Mirror failure at enqueue heals; a wiped disk is saved by the mirror (V91-03) ---
@@ -636,6 +650,7 @@ function wsClient(port) {
     // Wipe the local disk layer entirely (a redeploy): only the mirror
     // can bring the record back now.
     fs.rmSync(OUTBOX, { force: true });
+    await srv.stopRecordWorkersForTest();
     delete require.cache[require.resolve("./server.js")];
     srv = require("./server.js");
     recordMatchForSeat = srv.recordMatchForSeat;
@@ -661,6 +676,7 @@ function wsClient(port) {
     };
     mirror.set(k + "|user-v22d", { match_key: k, user_id: "user-v22d", payload: rec, created_at: new Date().toISOString() });
     mirrorGetError = 503; // the boot recovery read will fail
+    await srv.stopRecordWorkersForTest();
     delete require.cache[require.resolve("./server.js")];
     srv = require("./server.js");
     recordMatchForSeat = srv.recordMatchForSeat;
