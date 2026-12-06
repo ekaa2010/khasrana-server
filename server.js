@@ -11,14 +11,14 @@ const engine = require("./engine");
 const bot = require("./bot");
 const { chatBlocked } = require("./chatfilter");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
-// Theme ids as the client sends them: tables t1–t25, cards c1–c25. The
+// Theme ids as the client sends them: tables t1–t27, cards c1–c27. The
 // two halves are validated INDEPENDENTLY (audit T5): the old single regex
 // capped ids at 10 and nulled the WHOLE theme when either half failed, so
 // any room whose host picked a newer table or card set silently fell back
 // to no theme at all. Now a valid half is kept and only the invalid half
 // falls back to the default ("t1" / "c1").
-const TABLE_ID = /^t(?:[1-9]|1[0-9]|2[0-5])$/;
-const CARDS_ID = /^c(?:[1-9]|1[0-9]|2[0-5])$/;
+const TABLE_ID = /^t(?:[1-9]|1[0-9]|2[0-7])$/;
+const CARDS_ID = /^c(?:[1-9]|1[0-9]|2[0-7])$/;
 function cleanTheme(t) {
   if (!t || typeof t !== "object") return null;
   const table = TABLE_ID.test(String(t.table || "")) ? String(t.table) : "t1";
