@@ -712,17 +712,27 @@ setInterval(async () => {
   const now = Date.now();
   for (const [key, entry] of Array.from(pendingRecords)) {
     if (pendingRecords.get(key) !== entry) continue; // an exit elsewhere already handled it
-    if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
-    const { outcome } = await callRecordMatchOnce(entry.rec);
-    if (outcome === "ok") {
-      if (removePendingRecord(key, entry)) {
-        console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
+    // Single-flight (KH-126-04): the seat's own delivery loop and this
+    // flusher used to race on the same entry — the flusher's extra call
+    // interleaved with the loop's backoff and inflated the attempt
+    // count (test-idempotency (b) calls=3 instead of 2, (c) 6 instead
+    // of 5). One driver at a time per entry; the flag is memory-only,
+    // so a crash mid-delivery simply leaves the entry for the next boot.
+    if (entry.inflight) continue;
+    entry.inflight = true;
+    try {
+      if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
+      const { outcome } = await callRecordMatchOnce(entry.rec);
+      if (outcome === "ok") {
+        if (removePendingRecord(key, entry)) {
+          console.log("[records] pending record flushed (match_key " + entry.rec.matchKey + ") — pending queue depth: " + pendingRecords.size);
+        }
+      } else if (outcome === "fatal") {
+        deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
+      } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
+        deadLetterEntry(key, entry, null);
       }
-    } else if (outcome === "fatal") {
-      deadLetterEntry(key, entry, "record_match definitively rejected the record (HTTP 4xx) — retrying cannot succeed");
-    } else if (now - entry.firstFailedAt > RECORDS_DEADLETTER_MS) {
-      deadLetterEntry(key, entry, null);
-    }
+    } finally { entry.inflight = false; }
   }
 }, RECORDS_FLUSH_MS).unref?.();
 
@@ -868,7 +878,15 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, r
       // or a missing function simply leaves it queued for the flusher.
       const key = rec.matchKey + "|" + rec.userId;
       const entry = await enqueuePendingRecord(rec);
-      const outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS);
+      // Single-flight (KH-126-04): hold the entry while this loop is the
+      // delivery driver so the periodic flusher skips it (see the
+      // flusher's inflight guard). Cleared in finally — on "ok"/"fatal"
+      // the entry is already removed; on "retry"/"missing" the flusher
+      // becomes the driver from the next tick.
+      entry.inflight = true;
+      let outcome;
+      try { outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS); }
+      finally { entry.inflight = false; }
       if (outcome === "ok") {
         removePendingRecord(key, entry);
       } else if (outcome === "fatal") {
@@ -1358,13 +1376,17 @@ function verifyClient(info, cb) {
   // APK). Sandboxed web contexts send the same value; the payload/rate
   // limits above are the load-bearing protections.
   if (origin === "null") return cb(true);
-  if (origin.startsWith("https://ekaa2010.github.io")) return cb(true);
+  // Exact match only (KH-126-03): a startsWith prefix test also admitted
+  // look-alike hosts such as https://ekaa2010.github.io.evil.example.
+  if (origin === "https://ekaa2010.github.io") return cb(true);
   // The game's own domain (live 2026-12-03): web players on khasrana.com
   // were refused with 403 until these two lines shipped (server v23).
   if (origin === "https://khasrana.com" || origin === "https://www.khasrana.com") return cb(true);
   try {
     const u = new URL(origin);
-    if (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1") return cb(true);
+    // Canonical-form check: the header must be exactly the parsed origin
+    // (scheme://host[:port]) — no smuggled suffixes, paths or userinfo.
+    if (u.origin === origin && (u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1")) return cb(true);
   } catch { /* fall through to refusal */ }
   return cb(false, 403, "Forbidden origin");
 }
