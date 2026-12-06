@@ -550,6 +550,26 @@ async function mirrorDelete(rec) {
     });
   } catch { /* a stale mirror row is re-delivered idempotently on the next boot, never double-counted */ }
 }
+// Shared mirror promise (KH-126-04 residual, v127 retest): every driver
+// (the enqueueing seat call, the flusher's standing sync) goes through
+// this one helper, so a queue entry has AT MOST ONE mirror upsert in
+// flight at any moment — concurrent drivers await the same promise
+// instead of each POSTing their own copy. A settled failure clears the
+// stored promise so the next driver may retry; success latches
+// entry.mirrored.
+function ensureMirrored(entry) {
+  if (entry.mirrored) return Promise.resolve(true);
+  if (entry.mirrorPromise) return entry.mirrorPromise;
+  const p = (async () => {
+    const ok = await mirrorUpsert(entry.rec);
+    if (ok) entry.mirrored = true;
+    return ok;
+  })();
+  entry.mirrorPromise = p;
+  const clear = () => { if (entry.mirrorPromise === p) entry.mirrorPromise = null; };
+  p.then(clear, clear);
+  return p;
+}
 // Mirror recovery retry state (server v22, V91-04): a failed recovery
 // read schedules its own retry with a doubling delay, independent of
 // the record_match re-probe, and the retries never give up — a
@@ -680,8 +700,25 @@ function deadLetterEntry(key, entry, reason) {
 async function enqueuePendingRecord(rec) {
   const key = rec.matchKey + "|" + rec.userId;
   const existing = pendingRecords.get(key);
-  if (existing) return existing;
-  const entry = { rec, firstFailedAt: Date.now(), mirrored: false };
+  if (existing) {
+    // Already queued (KH-126-04 residual): ownership is decided HERE,
+    // synchronously — if another driver owns the entry, this caller
+    // must not start a second delivery loop for it; if it is unowned,
+    // this caller claims it. No await intervenes between the check and
+    // the claim, so two concurrent callers can never both own it.
+    if (existing.inflight) return { entry: existing, owner: false };
+    existing.inflight = true;
+    return { entry: existing, owner: true };
+  }
+  // Born claimed (KH-126-04 residual, v127 retest race): the entry
+  // enters the map ALREADY owned by this caller (inflight set at
+  // creation, before the first await below). The earlier shape set the
+  // flag only after the mirror await, and a slow mirrorUpsert opened a
+  // window in which the flusher claimed the same entry and ran a
+  // second mirror + a second RPC for it (writes=2, mirrors=2 for one
+  // logical record; the ledger's idempotency masked the duplicate
+  // delivery). The claim now precedes every await.
+  const entry = { rec, firstFailedAt: Date.now(), mirrored: false, inflight: true };
   // Durable BEFORE queued: the fsync'd file append comes first; only
   // then does the record count as queued (a crash between the two loses
   // nothing — the file is the record).
@@ -689,8 +726,8 @@ async function enqueuePendingRecord(rec) {
   catch (e) { console.error("[records] file outbox append failed (" + (e && e.message ? e.message : e) + ") — record held in memory and mirrored only"); }
   pendingRecords.set(key, entry);
   console.log("[records] record queued (match_key " + rec.matchKey + ", user " + rec.userId + ") — pending queue depth: " + pendingRecords.size);
-  if (await mirrorUpsert(rec)) entry.mirrored = true;
-  return entry;
+  await ensureMirrored(entry);
+  return { entry, owner: true };
 }
 
 // Pending-queue flusher: keeps retrying queued records with the same
@@ -721,7 +758,11 @@ setInterval(async () => {
     if (entry.inflight) continue;
     entry.inflight = true;
     try {
-      if (!entry.mirrored && await mirrorUpsert(entry.rec)) entry.mirrored = true;
+      await ensureMirrored(entry);
+      // Identity re-check after the await (KH-126-04 residual): the
+      // entry may have exited while the mirror call was in flight —
+      // only deliver for the exact entry still queued under this key.
+      if (pendingRecords.get(key) !== entry) continue;
       const { outcome } = await callRecordMatchOnce(entry.rec);
       if (outcome === "ok") {
         if (removePendingRecord(key, entry)) {
@@ -877,13 +918,19 @@ async function recordMatchForSeat(room, seatIdx, totals, winnerSeat, matchKey, r
       // definitive rejection dead-letters it, and a transient failure
       // or a missing function simply leaves it queued for the flusher.
       const key = rec.matchKey + "|" + rec.userId;
-      const entry = await enqueuePendingRecord(rec);
-      // Single-flight (KH-126-04): hold the entry while this loop is the
-      // delivery driver so the periodic flusher skips it (see the
-      // flusher's inflight guard). Cleared in finally — on "ok"/"fatal"
-      // the entry is already removed; on "retry"/"missing" the flusher
-      // becomes the driver from the next tick.
-      entry.inflight = true;
+      const enq = await enqueuePendingRecord(rec);
+      const entry = enq.entry;
+      // Single-flight ownership (KH-126-04 + v127 residual): the entry
+      // was claimed atomically inside enqueuePendingRecord — at birth
+      // for a fresh entry, or by the synchronous check-and-claim for an
+      // existing one. A non-owner call (the same seat key delivered
+      // twice concurrently) starts NO second loop and no second RPC:
+      // the record is durably queued and its owner (or, after release,
+      // the flusher) delivers it exactly once.
+      if (!enq.owner) return;
+      // Identity re-check after the enqueue awaits: run the delivery
+      // loop only for the exact entry still queued under this key.
+      if (pendingRecords.get(key) !== entry) return;
       let outcome;
       try { outcome = await attemptRecordMatch(rec, RECORD_MAX_ATTEMPTS); }
       finally { entry.inflight = false; }
