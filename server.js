@@ -147,6 +147,24 @@ if (!TRUSTED_RECORDS) {
 }
 const economyGlue = require("./economy-glue");
 economyGlue.init(SB_URL, SB_SERVICE_KEY);
+// KHASRANA MASTER (staging): tournament + royal-queue glue.
+const tourneyGlue = require("./tourney-glue").createTourneyGlue({
+  sbUrl: SB_URL, serviceKey: SB_SERVICE_KEY,
+  stateDir: process.env.ECONOMY_OUTBOX_DIR ? require("path").join(process.env.ECONOMY_OUTBOX_DIR, "..", "tourney") : null,
+  rooms,
+  makeRoom: ({ size = 2, listed = false, target = 100 } = {}) => {
+    const room = {
+      code: newCode(), size, hostSeat: 0, phase: "lobby",
+      listed, botDifficulty: "medium", botTimer: null, theme: cleanTheme(undefined),
+      target, turnTime: cleanTurnTime(undefined),
+      turnTimer: null, turnDeadline: null, turnEpoch: 0,
+      seats: Array.from({ length: size }, () => ({ name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
+      state: null, summary: null, matchKey: null, rematch: null, rematchTimer: null, lastEvent: null, createdAt: Date.now(), lastActivity: Date.now(),
+    };
+    rooms.set(room.code, room);
+    return room;
+  }
+});
 const tokenCache = new Map();
 // Token-cache hygiene (audit T19): entries already expire after 5 minutes
 // (the freshness window validateToken honours), but expired entries used
@@ -1040,7 +1058,8 @@ function startMatch(room) {
     if (s.bot && s.userId) { s.departed = true; s.departedProgress = 0; }
     else if (s.name && !s.bot && !s.connected) s.departedProgress = 0;
   });
-  room.matchKey = null;
+  room.matchKey = crypto.randomUUID();
+  economyGlue.markMatchStart(room);
   room.summary = null;
   room.lastEvent = null;
   engine.startRound(room.state);
@@ -1160,6 +1179,7 @@ function recordFinishedMatch(room, totals) {
   // ECONOMY V1 (staging): free-match coin/XP settlement, server-internal
   // only, idempotent on room.matchKey, outbox-retried. Never throws.
   try { economyGlue.settleFreeMatch(room, totals, plan); } catch (e) { console.warn("[econ] settle hook failed", e.message); }
+  try { tourneyGlue.onMatchEnd(room, totals, plan); } catch (e) { console.warn("[tny] hook failed", e.message); }
 }
 
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
@@ -1191,7 +1211,7 @@ function applyPlay(room, seat, cardId, picks) {
       // Server v19: ONE idempotency key for the whole finished match —
       // every seat's match row and ranked increment is keyed by it, and
       // clients see it in the state/summary to dedupe their local records.
-      room.matchKey = crypto.randomUUID();
+      room.matchKey = room.matchKey || crypto.randomUUID();
       res.roundOver.matchKey = room.matchKey;
       // Server v27: recording goes through the departure plan — the
       // recorded winner is the finishers' winner, not the engine's
@@ -1551,6 +1571,7 @@ wss.on("connection", (ws, req) => {
     try {
 
     if (m.t === "econ") { economyGlue.handleEcon(ws, m, send, validateToken); return; }
+    if (m.t === "tny") { tourneyGlue.handle(ws, m, send, validateToken); return; }
 
     if (m.t === "list") {
       const open = [];
@@ -1665,16 +1686,25 @@ wss.on("connection", (ws, req) => {
       const now = Date.now();
       if (room.lastFxAt && room.lastFxAt[seat] && now - room.lastFxAt[seat] < 1200) return;
       (room.lastFxAt = room.lastFxAt || {})[seat] = now;
-      // ECONOMY V1 (staging): crazy reactions are coin consumables for
-      // account seats — the server consumes 1 unit before relaying.
-      const fxUid = room.seats[seat] && room.seats[seat].userId;
-      if (fxUid && economyGlue.available()) {
-        economyGlue.consumeFx(fxUid, m.fx).then((okSend) => {
-          if (okSend) broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
-          else send(ws, { t: "fx-denied", fx: m.fx });
-        });
+      // KH NEXT: paid staging FX fail closed; never broadcast on debit failure.
+      if (economyGlue.available()) {
+        const s=room.seats[seat], target=room.seats[to], key=room.matchKey;
+        if(room.phase!=="playing"||!key||!s?.userId||s.bot||!target?.name||typeof m.event!=="string")
+          return send(ws,{t:"fx-denied",fx:m.fx});
+        const member=s.memberId, recipient=target.memberId;
+        economyGlue.consumeFx(s.userId,m.fx,m.event,key).then(okSend=>{
+          const cur=room.seats[seat], dest=room.seats[to];
+          if(okSend&&rooms.get(room.code)===room&&room.matchKey===key&&room.phase==="playing"&&cur?.memberId===member&&dest?.memberId===recipient){
+            broadcastAll(room,{t:"fx",fx:m.fx,from:seat,to,event:m.event});
+          }else{
+            // Staging only: if debit succeeded and room changed, reconcile
+            // the receipt before production; no unsafe replay or fail-open.
+            if(okSend) console.warn("[econ] FX reconciliation needed",key,m.event);
+            send(ws,{t:"fx-denied",fx:m.fx});
+          }
+        }).catch(()=>send(ws,{t:"fx-denied",fx:m.fx}));
       } else {
-        broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
+        broadcastAll(room,{t:"fx",fx:m.fx,from:seat,to});
       }
       return;
     }
