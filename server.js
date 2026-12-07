@@ -139,7 +139,7 @@ function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 // repo, never in a log. Without it the server falls back to the old
 // player-token writes (and warns once at startup).
 const SB_URL = process.env.KHASRANA_SB_URL || "https://ooyloaobatemfguiwyew.supabase.co";
-const SB_ANON = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
+const SB_ANON = process.env.KHASRANA_SB_ANON || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
 const SB_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
 const TRUSTED_RECORDS = SB_SERVICE_KEY.length > 0;
 if (!TRUSTED_RECORDS) {
