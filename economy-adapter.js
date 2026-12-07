@@ -1,0 +1,20 @@
+'use strict';
+// SERVER ONLY: construct with service role key, never expose this module to APK/WebView.
+// Do not attach free/royal RPC calls to arbitrary client socket messages.
+class SupabaseEconomy {
+ constructor({url,key,fetchImpl=fetch,royalEnabled=false}){if(!url||!key)throw Error('economy service unavailable');this.url=url.replace(/\/$/,'');this.key=key;this.fetch=fetchImpl;this.royalEnabled=royalEnabled}
+ async rpc(name,body){const res=await this.fetch(this.url+'/rest/v1/rpc/'+name,{method:'POST',headers:{apikey:this.key,Authorization:'Bearer '+this.key,'Content-Type':'application/json'},body:JSON.stringify(body)});if(!res.ok)throw Error('ECONOMY_DB_'+res.status);return res.json()}
+ core(op,uid,event,payload={}){return this.rpc('kh_econ_core',{op,u:uid,k:event,payload})}
+ async init(uid){await this.core('init',uid,'init');return this.snapshot(uid)}
+ snapshot(uid){return this.rpc('kh_econ_snapshot',{u:uid})}
+ daily(uid){return this.core('daily',uid,'daily')}
+ mission(uid,mission_key){return this.rpc('kh_econ_mission',{u:uid,mission_key})}
+ tutorial(uid){return this.core('tutorial',uid,'tutorial')}
+ cpu100(uid,verifiedCount){if(!Number.isSafeInteger(verifiedCount)||verifiedCount<100)throw Error('CPU_NOT_VERIFIED');return this.core('cpu100',uid,'cpu100',{server_verified_count:100})}
+ buy(uid,sku,qty,event){return this.core('buy',uid,event,{sku,qty})}
+ consume(uid,sku,event){return this.core('consume',uid,event,{sku})}
+ freeFinish({id,players,winner=null,forfeits=[]}){return this.rpc('kh_econ_match',{op:'free',m:id,participants:players,stake:0,winner,forfeits,voided:false})}
+ royalReserve({id,players,stake}){if(!this.royalEnabled)throw Error('ROYAL_DISABLED');return this.rpc('kh_econ_match',{op:'reserve',m:id,participants:players,stake,winner:null,forfeits:[],voided:false})}
+ royalFinish({id,winner=null,voided=false}){return this.rpc('kh_econ_match',{op:'settle',m:id,participants:null,stake:0,winner,forfeits:[],voided})}
+}
+module.exports={SupabaseEconomy};

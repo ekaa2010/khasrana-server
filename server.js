@@ -145,6 +145,8 @@ const TRUSTED_RECORDS = SB_SERVICE_KEY.length > 0;
 if (!TRUSTED_RECORDS) {
   console.warn("SUPABASE_SERVICE_KEY not set — trusted records disabled, falling back to player-token writes");
 }
+const economyGlue = require("./economy-glue");
+economyGlue.init(SB_URL, SB_SERVICE_KEY);
 const tokenCache = new Map();
 // Token-cache hygiene (audit T19): entries already expire after 5 minutes
 // (the freshness window validateToken honours), but expired entries used
@@ -1155,6 +1157,9 @@ function recordFinishedMatch(room, totals) {
   for (let i = 0; i < room.seats.length; i++) {
     recordMatchForSeat(room, i, totals, plan.winnerSeat, room.matchKey, plan.perSeat[i]);
   }
+  // ECONOMY V1 (staging): free-match coin/XP settlement, server-internal
+  // only, idempotent on room.matchKey, outbox-retried. Never throws.
+  try { economyGlue.settleFreeMatch(room, totals, plan); } catch (e) { console.warn("[econ] settle hook failed", e.message); }
 }
 
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
@@ -1545,6 +1550,8 @@ wss.on("connection", (ws, req) => {
     const err = (error, code) => send(ws, { t: "error", error, code: code || "err" });
     try {
 
+    if (m.t === "econ") { economyGlue.handleEcon(ws, m, send, validateToken); return; }
+
     if (m.t === "list") {
       const open = [];
       rooms.forEach((r) => {
@@ -1658,7 +1665,17 @@ wss.on("connection", (ws, req) => {
       const now = Date.now();
       if (room.lastFxAt && room.lastFxAt[seat] && now - room.lastFxAt[seat] < 1200) return;
       (room.lastFxAt = room.lastFxAt || {})[seat] = now;
-      broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
+      // ECONOMY V1 (staging): crazy reactions are coin consumables for
+      // account seats — the server consumes 1 unit before relaying.
+      const fxUid = room.seats[seat] && room.seats[seat].userId;
+      if (fxUid && economyGlue.available()) {
+        economyGlue.consumeFx(fxUid, m.fx).then((okSend) => {
+          if (okSend) broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
+          else send(ws, { t: "fx-denied", fx: m.fx });
+        });
+      } else {
+        broadcastAll(room, { t: "fx", fx: m.fx, from: seat, to });
+      }
       return;
     }
 
