@@ -2,11 +2,14 @@
 // Staging candidate. No production payments/royal/tournaments. Claim evidence is server-only.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {SupabaseEconomy}=require('./economy-adapter');
-const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock',classic_dragon:'dragon',classic_wave:'wave',classic_tomato:'tomato',classic_bomb:'bomb',classic_chicken:'chicken',classic_freeze:'freeze',classic_punch:'punch',classic_hearts:'hearts'});
+const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock',classic_dragon:'classic_dragon',classic_wave:'classic_wave',classic_tomato:'classic_tomato',classic_bomb:'classic_bomb',classic_chicken:'classic_chicken',classic_freeze:'classic_freeze',classic_punch:'classic_punch',classic_hearts:'classic_hearts'});
+const FX_CATALOG_VERSION=2;
+const FX_PRODUCTS=new Set(Object.values(FX_SKU));
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,clock=()=>Date.now(),logger=console}={}){
  let flushing=false;const rate=new Map(),seen=new Map(),active=new Set();
  function available(){return !!econ}
+ function withCatalog(snapshot){return {...snapshot,fxCatalogVersion:FX_CATALOG_VERSION}}
  function canQueue(){return !!outboxDir}
  function ensureOut(){if(!outboxDir)throw Error('ECON_OUTBOX_REQUIRED');fs.mkdirSync(outboxDir,{recursive:true,mode:0o700})}
  function fileFor(id){return path.join(outboxDir,crypto.createHash('sha256').update(id).digest('hex')+'.json')}
@@ -53,7 +56,7 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   try{
    let result;
    switch(m.op){
-    case 'snapshot':return reply({ok:true,snapshot:await econ.init(uid)});
+    case 'snapshot':return reply({ok:true,snapshot:withCatalog(await econ.init(uid))});
     case 'daily':await econ.init(uid);result=await econ.daily(uid);break;
     case 'missions':return reply({ok:true,missions:await econ.rpc('kh_econ_missions',{u:uid})});
     case 'mission':if(!['daily_play3','daily_win2','weekly_play20'].includes(m.mission))return reply({ok:false,error:'BAD_MISSION'});result=await econ.mission(uid,m.mission);break;
@@ -63,27 +66,29 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
      await econ.init(uid);result=await econ.subscribe(uid,m.plan,'sub:'+m.event);break
     }
     case 'buy':{
-     // Only eight mapped consumables can be purchased in approved staging FX mode.
-     // Cosmetic purchase disabled until equip + entitlement API ships. No client price.
-     const BUYABLE=['laugh','shock','hearts','punch','tomato','freeze','wave','chicken','bomb','dragon','avatar_prince','avatar_king','ring_silver','ring_gold','cards_royal','table_night','theme_cafe','theme_palace','theme_dragon'];
+     // FX catalog revision prevents stale clients purchasing the wrong edition.
+     // The DB catalog, never client price, is authoritative.
+     const BUYABLE=[...FX_PRODUCTS,'avatar_prince','avatar_king','ring_silver','ring_gold','cards_royal','table_night','theme_cafe','theme_palace','theme_dragon'];
      if(!fxStaging||!BUYABLE.includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(FX_PRODUCTS.has(m.sku)&&m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||'')||![1,5,10,25].includes(m.qty))return reply({ok:false,error:'BAD_BUY'});
      result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
     }
     case 'consume_local_fx':{
      // CPU play is local, never evidence for a reward or a match result.
      // Authenticated users can only consume their own purchased FX quantity.
-     if(!fxStaging||!Object.values(FX_SKU).includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(!fxStaging||!FX_PRODUCTS.has(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||''))return reply({ok:false,error:'BAD_EVENT'});
      result=await econ.consume(uid,m.sku,'local-fx:'+m.event);break
     }
     default:return reply({ok:false,error:'BAD_OP'})
    }
-   return reply({ok:true,result,snapshot:await econ.snapshot(uid)})
+   return reply({ok:true,result,snapshot:withCatalog(await econ.snapshot(uid))})
   }catch(e){return reply({ok:false,error:errorCode(e)})}
  }
- async function consumeFx(uid,fxName,event,matchId){
-  if(!econ||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
+ async function consumeFx(uid,fxName,event,matchId,fxCatalogVersion){
+  if(fxCatalogVersion!==FX_CATALOG_VERSION||!econ||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
   const id=matchId+':'+uid+':'+event, now=clock();if(active.has(id)||seen.has(id))return false;
   if(seen.size>50000){for(const [k,v] of seen){if(now-v>86400000)seen.delete(k)}if(seen.size>50000)return false}
   active.add(id);
@@ -102,4 +107,4 @@ function init(sbUrl,serviceKey){
  singleton=createGlue({econ,outboxDir,publicRoomStaging:process.env.ECONOMY_PUBLIC_REWARD_STAGING==='1',fxStaging:process.env.ECONOMY_FX_STAGING==='1'});
  setInterval(()=>void singleton.flushOutbox(),30000).unref();void singleton.flushOutbox();return econ
 }
-module.exports={createGlue,init,FX_SKU,...Object.fromEntries(['available','markMatchStart','settleFreeMatch','flushOutbox','handleEcon','consumeFx'].map(k=>[k,(...a)=>singleton[k](...a)]))};
+module.exports={createGlue,init,FX_SKU,FX_CATALOG_VERSION,...Object.fromEntries(['available','markMatchStart','settleFreeMatch','flushOutbox','handleEcon','consumeFx'].map(k=>[k,(...a)=>singleton[k](...a)]))};

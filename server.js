@@ -1692,7 +1692,7 @@ wss.on("connection", (ws, req) => {
         if(room.phase!=="playing"||!key||!s?.userId||s.bot||!target?.name||typeof m.event!=="string")
           return send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null});
         const member=s.memberId, recipient=target.memberId;
-        economyGlue.consumeFx(s.userId,m.fx,m.event,key).then(okSend=>{
+        economyGlue.consumeFx(s.userId,m.fx,m.event,key,m.fxCatalogVersion).then(okSend=>{
           const cur=room.seats[seat], dest=room.seats[to];
           if(okSend&&rooms.get(room.code)===room&&room.matchKey===key&&room.phase==="playing"&&cur?.memberId===member&&dest?.memberId===recipient){
             broadcastAll(room,{t:"fx",fx:m.fx,from:seat,to,event:m.event});
