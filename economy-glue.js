@@ -70,6 +70,13 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
      if(!UUID.test(m.event||'')||![1,5,10,25].includes(m.qty))return reply({ok:false,error:'BAD_BUY'});
      result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
     }
+    case 'consume_local_fx':{
+     // CPU play is local, never evidence for a reward or a match result.
+     // Authenticated users can only consume their own purchased FX quantity.
+     if(!fxStaging||!Object.values(FX_SKU).includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(!UUID.test(m.event||''))return reply({ok:false,error:'BAD_EVENT'});
+     result=await econ.consume(uid,m.sku,'local-fx:'+m.event);break
+    }
     default:return reply({ok:false,error:'BAD_OP'})
    }
    return reply({ok:true,result,snapshot:await econ.snapshot(uid)})
