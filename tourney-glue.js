@@ -20,7 +20,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function createTourneyGlue(opts) {
   const { sbUrl, serviceKey, stateDir, rooms, makeRoom, logger = console } = opts || {};
-  const enabled = process.env.ECONOMY_TOURNEY_STAGING === '1' && !!sbUrl && !!serviceKey && !!stateDir;
+  const enabled = false; // Paid tournaments/royal are intentionally locked for this official release.
   const stateFile = stateDir ? path.join(stateDir, 'tourney-state.json') : null;
   let T = new Map();       // id -> tournament
   let royalQ = new Map();  // stake -> [{uid, name, at}]
@@ -316,7 +316,8 @@ function createTourneyGlue(opts) {
 
   async function handle(ws, m, send, validateToken) {
     const reply = (o) => send(ws, { t: 'tny', req: typeof m.req === 'string' ? m.req.slice(0, 96) : '', ...o });
-    if (!enabled) return reply({ ok: false, error: 'ECONOMY_OFF' });
+    if (!enabled && m.op!=='leaderboard') return reply({ ok: false, error: 'ECONOMY_OFF' });
+    if (!sbUrl||!serviceKey) return reply({ ok: false, error: 'ECONOMY_OFF' });
     const token = String((m && m.authToken) || '').slice(0, 2000);
     let uid;
     try { uid = await validateToken(token); } catch { return reply({ ok: false, error: 'AUTH' }); }

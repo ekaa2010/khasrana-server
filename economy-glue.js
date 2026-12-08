@@ -1,13 +1,17 @@
 'use strict';
-// Staging candidate. No production payments/royal/tournaments. Claim evidence is server-only.
+// v153 production: server-authoritative economy, durable PostgreSQL queues. No real payments.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {SupabaseEconomy}=require('./economy-adapter');
-const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock',classic_dragon:'dragon',classic_wave:'wave',classic_tomato:'tomato',classic_bomb:'bomb',classic_chicken:'chicken',classic_freeze:'freeze',classic_punch:'punch',classic_hearts:'hearts'});
+const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock',classic_dragon:'classic_dragon',classic_wave:'classic_wave',classic_tomato:'classic_tomato',classic_bomb:'classic_bomb',classic_chicken:'classic_chicken',classic_freeze:'classic_freeze',classic_punch:'classic_punch',classic_hearts:'classic_hearts'});
+const FX_CATALOG_VERSION=2;
+const FX_PRODUCTS=new Set(Object.values(FX_SKU));
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,clock=()=>Date.now(),logger=console}={}){
- let flushing=false;const rate=new Map(),seen=new Map(),active=new Set();
- function available(){return !!econ}
- function canQueue(){return !!outboxDir}
+function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,requireHealth=false,clock=()=>Date.now(),logger=console}={}){
+ let flushing=false,ready=!requireHealth;const rate=new Map(),seen=new Map(),active=new Set(),pendingFree=new Map();
+ function available(){return !!econ&&ready}
+ function health(){return available()?'ready':econ?'pending':'off'}
+ function withCatalog(snapshot){return {...snapshot,fxCatalogVersion:FX_CATALOG_VERSION}}
+ function canQueue(){return !!outboxDir||typeof econ?.enqueueFree==='function'}
  function ensureOut(){if(!outboxDir)throw Error('ECON_OUTBOX_REQUIRED');fs.mkdirSync(outboxDir,{recursive:true,mode:0o700})}
  function fileFor(id){return path.join(outboxDir,crypto.createHash('sha256').update(id).digest('hex')+'.json')}
  function persist(kind,payload){
@@ -17,14 +21,24 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   try{fs.renameSync(tmp,dest)}catch(e){try{fs.unlinkSync(tmp)}catch{}throw e}return dest
  }
  async function flushOutbox(){
-  if(!econ||!outboxDir||flushing)return;flushing=true;
-  try{ensureOut();const files=fs.readdirSync(outboxDir).filter(f=>/^[a-f0-9]{64}\.json$/.test(f));for(const f of files){const full=path.join(outboxDir,f);try{const entry=JSON.parse(fs.readFileSync(full,'utf8'));if(entry.kind!=='freeFinish')throw Error('UNSUPPORTED_OUTBOX_KIND');await econ.freeFinish(entry.payload);fs.unlinkSync(full)}catch(e){logger.warn('[econ] pending entry retained:',f,String(e.message).slice(0,90))}}}finally{flushing=false}
+  if(!econ||flushing)return;flushing=true;
+  try{
+   if(requireHealth){const h=await econ.health();ready=!!(h&&h.version===153&&h.fxCatalogVersion===2&&h.products===18);if(!ready)return;}
+   if(typeof econ.enqueueFree==='function'){
+    for(const [id,payload] of pendingFree){try{await econ.enqueueFree(payload);pendingFree.delete(id)}catch(e){logger.warn('[econ] unacknowledged result retained in memory',String(e.message).slice(0,90));break}}
+    await econ.flushFree();
+    await econ.reconcileFx();
+   }else if(outboxDir){
+    ensureOut();const files=fs.readdirSync(outboxDir).filter(f=>/^[a-f0-9]{64}\.json$/.test(f));for(const f of files){const full=path.join(outboxDir,f);try{const entry=JSON.parse(fs.readFileSync(full,'utf8'));if(entry.kind!=='freeFinish')throw Error('UNSUPPORTED_OUTBOX_KIND');await econ.freeFinish(entry.payload);fs.unlinkSync(full)}catch(e){logger.warn('[econ] pending entry retained:',f,String(e.message).slice(0,90))}}
+   }
+  } catch(e){if(requireHealth)ready=false;logger.warn('[econ] DB temporarily unavailable',String(e.message).slice(0,90))}
+  finally{flushing=false}
  }
  // Snapshot taken at match birth, not fabricated by client. In production only server-owned
- // official matchmaking may mark room.economyMode; listed-room rewards are opt-in STAGING only.
+ // public listed-room rewards are explicitly enabled; private/CPU/bot matches do not earn coins.
  function markMatchStart(room){
   room.economyStart=null;
-  if(!econ||!canQueue()||!room.matchKey||!(room.economyMode==='official_free'||publicRoomStaging&&room.listed===true))return false;
+  if(!available()||!canQueue()||!room.matchKey||!(room.economyMode==='official_free'||publicRoomStaging&&room.listed===true))return false;
   const ss=room.seats;if(!Array.isArray(ss)||ss.length<2||ss.length>4||ss.some(s=>!s||!s.name||s.bot||!s.connected||!UUID.test(s.userId||'')))return false;
   const uids=ss.map(s=>s.userId);if(new Set(uids).size!==uids.length)return false;
   room.economyStart={id:room.matchKey,seats:ss.map(s=>({uid:s.userId,member:s.memberId}))};return true
@@ -38,14 +52,20 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
  }
  function settleFreeMatch(room,totals,plan){
   const payload=settlement(room,plan);if(!payload)return false;
-  // Write BEFORE first network attempt. Each file independent: flush cannot erase new entries.
-  try{persist('freeFinish',payload);void flushOutbox();return true}catch(e){logger.error('[econ] durable queue failed; NO award attempted',String(e.message));return false}
+  // Persist via the database queue; unacknowledged requests retry in memory.
+  try{
+   if(typeof econ.enqueueFree==='function'){
+    if(pendingFree.size>=10000&&!pendingFree.has(payload.id))throw Error('ECON_QUEUE_FULL');
+    pendingFree.set(payload.id,payload);
+   }else persist('freeFinish',payload);
+   void flushOutbox();return true
+  }catch(e){logger.error('[econ] settlement queue failed; NO award attempted',String(e.message));return false}
  }
  function limited(uid,op){const now=clock(),old=rate.get(uid)||{at:now,n:0};if(now-old.at>60000){old.at=now;old.n=0}old.n++;rate.set(uid,old);if(rate.size>10000){for(const [k,v] of rate){if(now-v.at>60000)rate.delete(k)}while(rate.size>10000)rate.delete(rate.keys().next().value)}return old.n>(op==='snapshot'?40:20)}
  function errorCode(e){const m=String(e?.message||e);for(const c of ['INSUFFICIENT_COINS','ALREADY_OWNED','MISSION_INCOMPLETE','NO_STOCK','BAD_EVENT','EVENT_CONFLICT','TIER_LOCKED','NO_WALLET'])if(m.includes(c))return c;return 'ECONOMY_TEMPORARY'}
  async function handleEcon(ws,m,send,validateToken){
   const reply=(o)=>send(ws,{t:'econ',req:typeof m.req==='string'?m.req.slice(0,96):'',...o});
-  if(!econ)return reply({ok:false,error:'ECONOMY_OFF'});
+  if(!available())return reply({ok:false,error:'ECONOMY_OFF'});
   const token=typeof m.authToken==='string'&&m.authToken.length<=2000?m.authToken:'';let uid;
   try{uid=await validateToken(token)}catch{return reply({ok:false,error:'AUTH'})}
   if(!uid||!UUID.test(uid))return reply({ok:false,error:'AUTH'});
@@ -53,53 +73,61 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   try{
    let result;
    switch(m.op){
-    case 'snapshot':return reply({ok:true,snapshot:await econ.init(uid)});
+    case 'snapshot':return reply({ok:true,snapshot:withCatalog(await econ.init(uid))});
     case 'daily':await econ.init(uid);result=await econ.daily(uid);break;
     case 'missions':return reply({ok:true,missions:await econ.rpc('kh_econ_missions',{u:uid})});
     case 'mission':if(!['daily_play3','daily_win2','weekly_play20'].includes(m.mission))return reply({ok:false,error:'BAD_MISSION'});result=await econ.mission(uid,m.mission);break;
     case 'tutorial':return reply({ok:false,error:'SERVER_EVIDENCE_REQUIRED'});
-    case 'subscribe':{
-     if(!['weekly','monthly'].includes(m.plan)||!UUID.test(m.event||''))return reply({ok:false,error:'BAD_PLAN'});
-     await econ.init(uid);result=await econ.subscribe(uid,m.plan,'sub:'+m.event);break
-    }
+    case 'subscribe':return reply({ok:false,error:'BILLING_DISABLED'});
     case 'buy':{
-     // Only eight mapped consumables can be purchased in approved staging FX mode.
-     // Cosmetic purchase disabled until equip + entitlement API ships. No client price.
-     const BUYABLE=['laugh','shock','hearts','punch','tomato','freeze','wave','chicken','bomb','dragon','avatar_prince','avatar_king','ring_silver','ring_gold','cards_royal','table_night','theme_cafe','theme_palace','theme_dragon'];
+     // FX catalog revision prevents stale clients purchasing the wrong edition.
+     // The DB catalog, never client price, is authoritative.
+     const BUYABLE=[...FX_PRODUCTS];
      if(!fxStaging||!BUYABLE.includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(FX_PRODUCTS.has(m.sku)&&m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||'')||![1,5,10,25].includes(m.qty))return reply({ok:false,error:'BAD_BUY'});
-     result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
+     await econ.init(uid);result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
     }
     case 'consume_local_fx':{
      // CPU play is local, never evidence for a reward or a match result.
      // Authenticated users can only consume their own purchased FX quantity.
-     if(!fxStaging||!Object.values(FX_SKU).includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(!fxStaging||!FX_PRODUCTS.has(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
+     if(m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||''))return reply({ok:false,error:'BAD_EVENT'});
      result=await econ.consume(uid,m.sku,'local-fx:'+m.event);break
     }
     default:return reply({ok:false,error:'BAD_OP'})
    }
-   return reply({ok:true,result,snapshot:await econ.snapshot(uid)})
+   return reply({ok:true,result,snapshot:withCatalog(await econ.snapshot(uid))})
   }catch(e){return reply({ok:false,error:errorCode(e)})}
  }
- async function consumeFx(uid,fxName,event,matchId){
-  if(!econ||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
+ async function consumeFx(uid,fxName,event,matchId,fxCatalogVersion){
+  if(fxCatalogVersion!==FX_CATALOG_VERSION||!available()||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
   const id=matchId+':'+uid+':'+event, now=clock();if(active.has(id)||seen.has(id))return false;
   if(seen.size>50000){for(const [k,v] of seen){if(now-v>86400000)seen.delete(k)}if(seen.size>50000)return false}
   active.add(id);
-  try{await econ.consume(uid,FX_SKU[fxName],'fx:'+id);seen.set(id,now);return true}
+  try{
+   if(typeof econ.onlineFx==='function'){
+    const receipt=await econ.onlineFx('consume',uid,FX_SKU[fxName],'fx:'+id);
+    if(receipt?.status!=='pending')return false;
+   }else await econ.consume(uid,FX_SKU[fxName],'fx:'+id);
+   seen.set(id,now);return true
+  }
   catch(e){logger.warn('[econ] FX denied; no fail-open',errorCode(e));return false}finally{active.delete(id)}
  }
- return {available,markMatchStart,settleFreeMatch,settlement,flushOutbox,handleEcon,consumeFx,FX_SKU}
+ async function finishFx(uid,fxName,event,matchId,delivered){
+  if(!econ||typeof econ.onlineFx!=='function'||!Object.hasOwn(FX_SKU,fxName)||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||''))return false;
+  try{const r=await econ.onlineFx(delivered?'deliver':'refund',uid,FX_SKU[fxName],'fx:'+matchId+':'+uid+':'+event);return r?.status===(delivered?'delivered':'refunded')}
+  catch(e){logger.warn('[econ] FX receipt will reconcile',errorCode(e));return false}
+ }
+ return {available,health,markMatchStart,settleFreeMatch,settlement,flushOutbox,handleEcon,consumeFx,finishFx,FX_SKU}
 }
 let singleton=createGlue();
 function init(sbUrl,serviceKey){
  if(process.env.ECONOMY_ENABLED!=='1'||!serviceKey){console.log('[econ] disabled');return null}
- const outboxDir=process.env.ECONOMY_OUTBOX_DIR;
- if(!outboxDir||!path.isAbsolute(outboxDir)){console.warn('[econ] persistent ECONOMY_OUTBOX_DIR required; economy stays off');return null}
- try{fs.mkdirSync(outboxDir,{recursive:true,mode:0o700});fs.accessSync(outboxDir,fs.constants.W_OK)}catch{console.warn('[econ] outbox unavailable');return null}
+ if(sbUrl!=='https://ooyloaobatemfguiwyew.supabase.co'){console.warn('[econ] wrong production project');return null}
  const econ=new SupabaseEconomy({url:sbUrl,key:serviceKey,royalEnabled:false});
- singleton=createGlue({econ,outboxDir,publicRoomStaging:process.env.ECONOMY_PUBLIC_REWARD_STAGING==='1',fxStaging:process.env.ECONOMY_FX_STAGING==='1'});
+ singleton=createGlue({econ,requireHealth:true,publicRoomStaging:process.env.ECONOMY_PUBLIC_REWARD_ENABLED==='1',fxStaging:process.env.ECONOMY_FX_ENABLED==='1'});
  setInterval(()=>void singleton.flushOutbox(),30000).unref();void singleton.flushOutbox();return econ
 }
-module.exports={createGlue,init,FX_SKU,...Object.fromEntries(['available','markMatchStart','settleFreeMatch','flushOutbox','handleEcon','consumeFx'].map(k=>[k,(...a)=>singleton[k](...a)]))};
+module.exports={createGlue,init,FX_SKU,FX_CATALOG_VERSION,...Object.fromEntries(['available','health','markMatchStart','settleFreeMatch','flushOutbox','handleEcon','consumeFx','finishFx'].map(k=>[k,(...a)=>singleton[k](...a)]))};
