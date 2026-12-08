@@ -45,38 +45,39 @@ const isJack = (c) => c.rank === "J";
 const isKomi = (c) => c.rank === "7" && c.suit === 2; // 7 of diamonds (suit 2)
 const isSweeper = (c) => isJack(c) || isKomi(c);
 
-let _budget = 0;
 function partitionable(cards, V) {
-  const vals = [];
-  for (let i = 0; i < cards.length; i++) {
-    const v = cards[i].value;
-    if (v === null || v > V) return false;
-    vals.push(v);
-  }
+  if (!Number.isInteger(V) || V < 1 || V > 10) return false;
+  const counts = Array(V + 1).fill(0);
   let total = 0;
-  for (let k = 0; k < vals.length; k++) total += vals[k];
+  for (const card of cards) {
+    const v = card.value;
+    if (!Number.isInteger(v) || v < 1 || v > V) return false;
+    counts[v]++; total += v;
+  }
   if (total % V !== 0) return false;
-  const n = vals.length, full = (1 << n) - 1, memo = {};
-  _budget = 60000;
-  function solve(mask) {
-    if (mask === full) return true;
-    if (memo[mask]) return false;
-    if (--_budget < 0) return false;
-    let i = 0; while (mask & (1 << i)) i++;
-    const rest = [];
-    for (let j = i + 1; j < n; j++) if (!(mask & (1 << j))) rest.push(j);
-    let found = false;
-    (function enumSub(idx, sum, chosen) {
-      if (found || _budget < 0) return;
-      _budget--;
-      if (sum === V) { if (solve(mask | chosen | (1 << i))) found = true; return; }
-      if (sum > V || idx >= rest.length) return;
-      const jj = rest[idx];
-      enumSub(idx + 1, sum + vals[jj], chosen | (1 << jj));
-      enumSub(idx + 1, sum, chosen);
-    })(0, vals[i], 0);
-    if (!found) memo[mask] = true;
-    return found;
+  const failed = new Set();
+  function solve(rem) {
+    if (rem === 0 && counts.every(c => c === 0)) return true;
+    const key = rem + ':' + counts.join(',');
+    if (failed.has(key)) return false;
+    if (rem === 0) {
+      let v = V;
+      while (v > 0 && !counts[v]) v--;
+      counts[v]--;
+      const ok = solve(V - v);
+      counts[v]++;
+      if (ok) return true;
+    } else {
+      for (let v = rem; v >= 1; v--) {
+        if (!counts[v]) continue;
+        counts[v]--;
+        const ok = solve(rem - v);
+        counts[v]++;
+        if (ok) return true;
+      }
+    }
+    failed.add(key);
+    return false;
   }
   return solve(0);
 }

@@ -7,7 +7,7 @@ const { spawn } = require("child_process");
 const http = require("http");
 const path = require("path");
 
-const SUITES = ["test-engine.js", "test-deal-fairness.js", "test-trusted-records.js", "test-idempotency.js", "test-guards.js", "test-chatfilter.js", "test.js", "test-names.js", "test-recovery.js", "test-turntimeout.js", "test-departure.js", "test-records-race.js"];
+const SUITES = ["test-engine.js", "test-bitmask.js", "test-deal-fairness.js", "test-trusted-records.js", "test-idempotency.js", "test-guards.js", "test-chatfilter.js", "test.js", "test-names.js", "test-recovery.js", "test-turntimeout.js", "test-departure.js", "test-records-race.js"];
 const PORT = 8080;
 
 function health() {
