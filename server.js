@@ -126,7 +126,7 @@ const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire"
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
 // The WebRTC signaling kinds the client sends inside {t:"rtc"} payloads.
 const RTC_KINDS = ["hello", "voice-on", "voice-off", "offer", "answer", "ice", "candidate"];
-const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts"];
+const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts", "laugh", "shock"];
 const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 
@@ -1690,7 +1690,7 @@ wss.on("connection", (ws, req) => {
       if (economyGlue.available()) {
         const s=room.seats[seat], target=room.seats[to], key=room.matchKey;
         if(room.phase!=="playing"||!key||!s?.userId||s.bot||!target?.name||typeof m.event!=="string")
-          return send(ws,{t:"fx-denied",fx:m.fx});
+          return send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null});
         const member=s.memberId, recipient=target.memberId;
         economyGlue.consumeFx(s.userId,m.fx,m.event,key).then(okSend=>{
           const cur=room.seats[seat], dest=room.seats[to];
@@ -1700,9 +1700,9 @@ wss.on("connection", (ws, req) => {
             // Staging only: if debit succeeded and room changed, reconcile
             // the receipt before production; no unsafe replay or fail-open.
             if(okSend) console.warn("[econ] FX reconciliation needed",key,m.event);
-            send(ws,{t:"fx-denied",fx:m.fx});
+            send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null});
           }
-        }).catch(()=>send(ws,{t:"fx-denied",fx:m.fx}));
+        }).catch(()=>send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null}));
       } else {
         broadcastAll(room,{t:"fx",fx:m.fx,from:seat,to});
       }

@@ -2,7 +2,7 @@
 // Staging candidate. No production payments/royal/tournaments. Claim evidence is server-only.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {SupabaseEconomy}=require('./economy-adapter');
-const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts'});
+const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock'});
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,clock=()=>Date.now(),logger=console}={}){
  let flushing=false;const rate=new Map(),seen=new Map(),active=new Set();
