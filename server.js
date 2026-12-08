@@ -9,7 +9,7 @@ const path = require("path");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
-const { chatBlocked } = require("./chatfilter");
+const { chatBlocked, cleanPlayerName } = require("./chatfilter");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
 // Theme ids as the client sends them: tables t1–t27, cards c1–c27. The
 // two halves are validated INDEPENDENTLY (audit T5): the old single regex
@@ -68,7 +68,10 @@ function newCode() {
   return code;
 }
 const newToken = () => crypto.randomBytes(18).toString("hex");
-const cleanName = (n) => String(n || "").trim().slice(0, 20) || "لاعب";
+// Names are sanitised and filtered server-side (chatfilter.cleanPlayerName):
+// control/bidi characters stripped, 20 code points max, links and clear
+// profanity fall back to the default name.
+const cleanName = (n) => cleanPlayerName(n);
 // Per-turn clock: 0 (or «بدون») = no limit; 1..120s accepted (the client
 // offers 10/20/30/60); anything else falls back to the 20s default.
 function cleanTurnTime(v) {

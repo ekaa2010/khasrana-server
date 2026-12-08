@@ -101,4 +101,37 @@ function chatBlocked(text) {
   return null;
 }
 
-module.exports = { chatBlocked, hasLink, hasBadWord };
+// ---- player names --------------------------------------------------------
+// Names get a NARROWER check than chat. The chat rules (token lists plus
+// suffixes, Latin substrings) flag real names — خولة, نيكي, Dick,
+// Scunthorpe — so a name is blocked only for a link, an unambiguous Arabic
+// profanity substring, or a Latin profanity that is a whole word of the
+// name (or the whole name once separators are squashed: "f u c k").
+function nameBlocked(name) {
+  const raw = String(name || "");
+  if (hasLink(raw)) return "link";
+  const norm = normalizeArabic(raw.toLowerCase());
+  const sq = collapseRepeats(squash(norm));
+  for (const w of AR_ANYWHERE) if (sq.includes(collapseRepeats(w))) return "word";
+  for (const t of arTokens(norm)) if (LATIN_ANYWHERE.includes(collapseRepeats(t))) return "word";
+  if (LATIN_ANYWHERE.includes(sq)) return "word";
+  return null;
+}
+
+// Server-side name sanitiser: strips control characters and the invisible
+// bidi/zero-width marks used to spoof or reorder a name (ZWJ/ZWNJ are kept
+// so emoji sequences survive), collapses whitespace, cuts at 20 code points
+// (never splitting a surrogate pair) and falls back when the result is
+// empty or blocked.
+function cleanPlayerName(n, fallback) {
+  const fb = fallback === undefined ? "لاعب" : fallback;
+  let s = String(n == null ? "" : n)
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200B\u200E\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  s = Array.from(s).slice(0, 20).join("").trim();
+  if (!s || nameBlocked(s)) return fb;
+  return s;
+}
+
+module.exports = { chatBlocked, hasLink, hasBadWord, nameBlocked, cleanPlayerName };

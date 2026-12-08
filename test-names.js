@@ -66,7 +66,18 @@ async function main() {
   checkLobby(B2, "room2 host's", "BobYan", "AliceZed");
   checkLobby(A2, "room2 joiner's", "BobYan", "AliceZed");
 
-  [A, B, A2, B2].forEach((c) => c.ws.close());
+  // Room 3: names are filtered server-side — a link/profanity name falls
+  // back to the default, a real name that tripped the chat filter survives.
+  const H = await client("x");
+  H.ws.send(JSON.stringify({ t: "create", name: "www.spam.com", size: 2, avatar: "basha" }));
+  await wait(300);
+  const J = await client("x");
+  J.ws.send(JSON.stringify({ t: "join", code: H.code, name: "خولة", avatar: "hanem" }));
+  await wait(400);
+  ok(H.lobby && H.lobby.seats[0].name === "لاعب", "link name falls back to the default (got " + (H.lobby && H.lobby.seats[0].name) + ")");
+  ok(H.lobby && H.lobby.seats[1].name === "خولة", "a real name that tripped the chat filter is kept (got " + (H.lobby && H.lobby.seats[1].name) + ")");
+
+  [A, B, A2, B2, H, J].forEach((c) => c.ws.close());
   console.log(failures === 0 ? "\nALL NAME-FLOW TESTS PASSED" : "\n" + failures + " FAILURES");
   process.exit(failures ? 1 : 0);
 }
