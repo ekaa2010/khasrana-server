@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 153;
+const SERVER_VERSION = 155;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -1585,6 +1585,13 @@ wss.on("connection", (ws, req) => {
       return;
     }
 
+    // V155: a live socket has exactly one seat. Reject accidental
+    // duplicate create/join and cross-room rejoin, without dropping the
+    // player's existing match or changing its recovery/recording rules.
+    const attachedSeat = myRoom && rooms.get(myRoom.code) === myRoom ? seatOf(myRoom, ws) : -1;
+    if (attachedSeat >= 0 && (m.t === "create" || m.t === "join"))
+      return err("انت موجود في غرفة بالفعل — اخرج منها الأول.", "already-in-room");
+
     if (m.t === "create") {
       // Global room cap (SD-09): the per-socket cap alone lets a crowd
       // of sockets mint rooms without bound and grow the rooms map (and
@@ -1634,6 +1641,8 @@ wss.on("connection", (ws, req) => {
       if (!room) return err("الغرفة دي مش موجودة.", "no-room");
       const idx = room.seats.findIndex((s) => s.token && s.token === m.token);
       if (idx < 0) return err("مش لاقي مقعدك في الغرفة دي — ممكن تكون مهلة الرجوع خلصت والمقعد بقى كمبيوتر.", "no-seat");
+      if (attachedSeat >= 0 && (myRoom !== room || attachedSeat !== idx))
+        return err("انت موجود في غرفة بالفعل — اخرج منها الأول.", "already-in-room");
       if (room.seats[idx].ws && room.seats[idx].ws !== ws) { try { room.seats[idx].ws.close(); } catch { } }
       room.seats[idx].ws = ws;
       room.seats[idx].connected = true;
@@ -1641,15 +1650,18 @@ wss.on("connection", (ws, req) => {
       myRoom = room;
       room.lastActivity = Date.now();
       send(ws, { t: "joined", code: room.code, seat: idx, token: room.seats[idx].token, size: room.size });
-      if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
-      // If the match is waiting on a seat with no clock running (e.g. the
-      // returner themselves, whose clock was never armed while away),
-      // restart the turn machinery — without touching a live deadline.
+      // V155: arm the returning player's clock BEFORE publishing state;
+      // preserve an already-running deadline (including another seat's).
       if (room.phase === "playing" && room.state && !room.turnDeadline) syncTurn(room);
+      if (room.phase === "lobby") broadcastLobby(room); else broadcast(room);
       return;
     }
 
     if (!myRoom) return err("لازم تدخل غرفة الأول.", "no-room-yet");
+    if (rooms.get(myRoom.code) !== myRoom) {
+      myRoom = null;
+      return err("الغرفة دي مش موجودة.", "no-room");
+    }
     const room = myRoom;
     const seat = seatOf(room, ws);
     if (seat < 0) return err("مش لاقي مقعدك.", "no-seat");
@@ -1868,7 +1880,7 @@ wss.on("connection", (ws, req) => {
 
   ws.on("close", () => {
     try {
-      if (!myRoom) return;
+      if (!myRoom || rooms.get(myRoom.code) !== myRoom) return;
       const seat = seatOf(myRoom, ws);
       if (seat >= 0) {
         // Seat recovery: the seat is NOT lost — it is reserved for the
