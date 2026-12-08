@@ -2,7 +2,7 @@
 // Staging candidate. No production payments/royal/tournaments. Claim evidence is server-only.
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
 const {SupabaseEconomy}=require('./economy-adapter');
-const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock'});
+const FX_SKU=Object.freeze({dragon:'dragon',wave:'wave',tomato:'tomato',bomb:'bomb',chickenfly:'chicken',freeze:'freeze',punch:'punch',hearts:'hearts',laugh:'laugh',shock:'shock',classic_dragon:'dragon',classic_wave:'wave',classic_tomato:'tomato',classic_bomb:'bomb',classic_chicken:'chicken',classic_freeze:'freeze',classic_punch:'punch',classic_hearts:'hearts'});
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,clock=()=>Date.now(),logger=console}={}){
  let flushing=false;const rate=new Map(),seen=new Map(),active=new Set();
@@ -83,7 +83,7 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   }catch(e){return reply({ok:false,error:errorCode(e)})}
  }
  async function consumeFx(uid,fxName,event,matchId){
-  if(!econ||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!FX_SKU[fxName])return false;
+  if(!econ||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
   const id=matchId+':'+uid+':'+event, now=clock();if(active.has(id)||seen.has(id))return false;
   if(seen.size>50000){for(const [k,v] of seen){if(now-v>86400000)seen.delete(k)}if(seen.size>50000)return false}
   active.add(id);

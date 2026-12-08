@@ -126,7 +126,7 @@ const EMOTES = ["chicken", "laugh", "joy", "cry", "wow", "angry", "clap", "fire"
   "ef_baba", "ef_nahar", "ef_halawa", "ef_kalam", "ef_moalem", "ef_mashmaoul", "ef_khosara", "ef_laab"];
 // The WebRTC signaling kinds the client sends inside {t:"rtc"} payloads.
 const RTC_KINDS = ["hello", "voice-on", "voice-off", "offer", "answer", "ice", "candidate"];
-const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts", "laugh", "shock"];
+const FX = ["dragon", "wave", "tomato", "bomb", "chickenfly", "freeze", "punch", "hearts", "laugh", "shock", "classic_dragon", "classic_wave", "classic_tomato", "classic_bomb", "classic_chicken", "classic_freeze", "classic_punch", "classic_hearts"];
 const AVATARS = ["moalem", "basha", "omda", "zarif", "cap", "set", "ostaz", "negm", "princess", "hanem"];
 function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 
@@ -1704,6 +1704,7 @@ wss.on("connection", (ws, req) => {
           }
         }).catch(()=>send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null}));
       } else {
+        if(m.fx.startsWith("classic_"))return send(ws,{t:"fx-denied",fx:m.fx,event:typeof m.event==="string"?m.event.slice(0,64):null});
         broadcastAll(room,{t:"fx",fx:m.fx,from:seat,to});
       }
       return;
