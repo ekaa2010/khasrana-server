@@ -41,5 +41,25 @@ expect("تمام كده اللعبة حلوة", null);
 expect("نيكل كروم", null); // contains نيك letters but innocent token نيكل
 expect("good game", null);
 expect("هههههه", null);
+// ---- player names (cleanPlayerName) ----
+const { cleanPlayerName } = require("./chatfilter");
+function expectName(input, want) {
+  const got = cleanPlayerName(input);
+  if (got === want) pass++; else { fail++; console.log("FAIL name:", JSON.stringify(input), "want", JSON.stringify(want), "got", JSON.stringify(got)); }
+}
+// real names must survive untouched (these tripped the chat filter)
+["خولة", "خولان", "نيكي", "Dick", "Scunthorpe", "Bitchell", "محمد", "راشد", "زبير", "Rashed", "أحمد كسبان", "نور ✨"].forEach((n) => expectName(n, n));
+// links and clear profanity fall back
+["www.x.com", "wa.me/2010", "Ahmed.com", "شرموط", "يا ابن الكلب", "fuck", "f u c k"].forEach((n) => expectName(n, "لاعب"));
+// sanitising
+expectName("", "لاعب");
+expectName(null, "لاعب");
+expectName("   ", "لاعب");
+expectName("  علي   حسن  ", "علي حسن");
+expectName("اب\u202Eجد", "ابجد");       // bidi override stripped
+expectName("زي\u200Bد", "زيد");         // zero-width space stripped
+expectName("a\u0000b\u0007c", "abc");   // control chars stripped
+expectName("ا".repeat(30), "ا".repeat(20)); // 20-char cap
+expectName("😀".repeat(25), "😀".repeat(20)); // cap counts code points, no split surrogate
 console.log(pass + " passed, " + fail + " failed");
 process.exit(fail ? 1 : 0);
