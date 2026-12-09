@@ -2191,4 +2191,7 @@ module.exports = {
   // departure (disconnect, grace expiry, rejoin).
   matchProgress, recordingPlan, recordFinishedMatch, DEPARTURE_LOSS_THRESHOLD,
   markDisconnected, expireGrace, clearGrace, startMatch,
+  // V157 closure: test-only hooks (module exports; not reachable over the network)
+  // used by test-v157-lifecycle.js to drive legal plays deterministically.
+  applyPlay, fallbackCardId,
 };
