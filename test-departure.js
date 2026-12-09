@@ -125,7 +125,7 @@ function unregister(room) { srv._internals.rooms.delete(room.code); room.seats.f
   process.env.KHASRANA_DEADLETTER_PATH = path.join(os.tmpdir(), "khasrana-dep-deadletter-" + process.pid + ".jsonl");
   srv = require("./server.js");
   engine = require("./engine.js");
-  check("server version is 27", srv.SERVER_VERSION === 27, "got " + srv.SERVER_VERSION);
+  check("server version is 157", srv.SERVER_VERSION === 157, "got " + srv.SERVER_VERSION);
   check("departure threshold is 0.75", srv.DEPARTURE_LOSS_THRESHOLD === 0.75);
 
   // --- 1. Departure at 40% + no return: nothing recorded for the departed
