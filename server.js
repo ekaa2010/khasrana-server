@@ -9,7 +9,7 @@ const path = require("path");
 const { WebSocketServer } = require("ws");
 const engine = require("./engine");
 const bot = require("./bot");
-const { chatBlocked } = require("./chatfilter");
+const { chatBlocked, cleanPlayerName } = require("./chatfilter");
 const BOT_LEVELS = ["easy", "medium", "hard", "pro"];
 // Theme ids as the client sends them: tables t1–t27, cards c1–c27. The
 // two halves are validated INDEPENDENTLY (audit T5): the old single regex
@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 155;
+const SERVER_VERSION = 157;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -68,7 +68,10 @@ function newCode() {
   return code;
 }
 const newToken = () => crypto.randomBytes(18).toString("hex");
-const cleanName = (n) => String(n || "").trim().slice(0, 20) || "لاعب";
+// Names are sanitised and filtered server-side (chatfilter.cleanPlayerName):
+// control/bidi characters stripped, 20 code points max, links and clear
+// profanity fall back to the default name.
+const cleanName = (n) => cleanPlayerName(n);
 // Per-turn clock: 0 (or «بدون») = no limit; 1..120s accepted (the client
 // offers 10/20/30/60); anything else falls back to the 20s default.
 function cleanTurnTime(v) {
@@ -1171,8 +1174,68 @@ function recordingPlan(room, totals) {
 // Record a naturally finished match for every seat, per the plan.
 // Called only from applyPlay at matchOver (room.recorded guards the
 // once-only firing); a match that never completes records nothing.
+// Pure helpers inserted into server.js by apply_patch.py.
+// Keep the already-approved departure rule and actual engine totals intact.
+function recordingOutcome(room, totals, plan) {
+  const results = room.seats.map((seat, i) => {
+    const opts = plan.perSeat[i];
+    if (opts && opts.skip) return 'skip';
+    if (opts && opts.forceResult) return opts.forceResult;
+    if (plan.winnerSeat >= 0) return i === plan.winnerSeat ? 'win' : 'loss';
+    const tieMin = opts && typeof opts.tieMin === 'number' ? opts.tieMin : Math.min(...totals);
+    return totals[i] === tieMin ? 'tie' : 'loss';
+  });
+  return { winnerSeat: plan.winnerSeat, results, departureAdjusted: room.seats.some(s => s && s.departed) };
+}
+// REVIEW FIX (Claude): cheap pre-check so a join against a started room only
+// costs an outbound auth call when some human seat is actually reserved
+// (disconnected, bound to an account, still inside its grace).
+function hasReservableSeat(room, now, graceMs) {
+  return !!room && ['playing','roundOver','matchOver'].includes(room.phase) && room.seats.some((s) =>
+    s && s.userId && !s.bot && !s.departed && !s.connected && !s.ws && s.token && typeof s.dcAt === 'number' && now >= s.dcAt && now - s.dcAt < graceMs);
+}
+// MOSS FIX (V157, pending independent re-review): bound the outbound auth
+// traffic the code+account recovery path can generate while a seat is
+// reserved. The hasReservableSeat precheck stops calls when NO seat is
+// reservable, and validateToken caches successes — but failed validations
+// are not cached, so a flood of distinct garbage tokens against a room
+// with a reserved seat used to cost one Supabase auth call per attempt
+// (measured: 40 joins -> 40 calls). Failed recovery validations are now
+// budgeted per room (and globally) over a window; once the budget is hit,
+// further recovery attempts for that room are refused locally with the
+// same "started" error until the window rolls. Successful recoveries
+// never consume budget, and budgets are per room, so one flooded room
+// cannot block recovery in another. Env-overridable for tests.
+const RECOVERY_BUDGET_MAX = Math.max(1, parseInt(process.env.KHASRANA_RECOVERY_BUDGET_MAX || "12", 10) || 12);
+const RECOVERY_BUDGET_GLOBAL_MAX = Math.max(1, parseInt(process.env.KHASRANA_RECOVERY_BUDGET_GLOBAL_MAX || "120", 10) || 120);
+const RECOVERY_BUDGET_MS = Math.max(250, parseInt(process.env.KHASRANA_RECOVERY_BUDGET_MS || "60000", 10) || 60000);
+const recoveryFailBudget = new Map(); // roomCode -> { windowStart, fails }
+let recoveryFailGlobal = { windowStart: 0, fails: 0 };
+function recoveryAuthBlocked(roomCode, now) {
+  const e = recoveryFailBudget.get(roomCode);
+  if (e && now - e.windowStart < RECOVERY_BUDGET_MS && e.fails >= RECOVERY_BUDGET_MAX) return true;
+  if (now - recoveryFailGlobal.windowStart < RECOVERY_BUDGET_MS && recoveryFailGlobal.fails >= RECOVERY_BUDGET_GLOBAL_MAX) return true;
+  return false;
+}
+function noteRecoveryAuthFailure(roomCode, now) {
+  let e = recoveryFailBudget.get(roomCode);
+  if (!e || now - e.windowStart >= RECOVERY_BUDGET_MS) { e = { windowStart: now, fails: 0 }; recoveryFailBudget.set(roomCode, e); }
+  e.fails++;
+  if (now - recoveryFailGlobal.windowStart >= RECOVERY_BUDGET_MS) recoveryFailGlobal = { windowStart: now, fails: 0 };
+  recoveryFailGlobal.fails++;
+}
+function reservedSeatForAccount(room, uid, now, graceMs) {
+  if (!uid || !room || !['playing','roundOver','matchOver'].includes(room.phase)) return -1;
+  const matches = room.seats.map((s,i) => s && s.userId === uid ? i : -1).filter(i => i >= 0);
+  if (matches.length !== 1) return -1;
+  const idx = matches[0], s = room.seats[idx];
+  return !s.bot && !s.departed && !s.connected && !s.ws && s.token && typeof s.dcAt === 'number' && now >= s.dcAt && now - s.dcAt < graceMs ? idx : -1;
+}
+
 function recordFinishedMatch(room, totals) {
   const plan = recordingPlan(room, totals);
+  // V157: freeze the recording decision before async persistence and broadcast.
+  if (room.summary) room.summary.recording = recordingOutcome(room, totals, plan);
   for (let i = 0; i < room.seats.length; i++) {
     recordMatchForSeat(room, i, totals, plan.winnerSeat, room.matchKey, plan.perSeat[i]);
   }
@@ -1624,7 +1687,31 @@ wss.on("connection", (ws, req) => {
         if (noteJoinFailure(clientIp)) { try { ws.close(); } catch { } }
         return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
       }
-      if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+      if (room.phase !== "lobby") {
+        if (typeof m.authToken !== "string" || m.authToken.length > 2000 || !m.authToken)
+          return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+        if (!hasReservableSeat(room, Date.now(), GRACE_MS)) return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+        if (recoveryAuthBlocked(room.code, Date.now())) return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+        validateToken(m.authToken).then((uid) => {
+          if (ws.readyState !== 1) return;
+          if (rooms.get(room.code) !== room || (myRoom && seatOf(myRoom, ws) >= 0))
+            return err("مش قادر أرجعك للغرفة دي.", "already-in-room");
+          const idx = reservedSeatForAccount(room, uid, Date.now(), GRACE_MS);
+          if (idx < 0) { noteRecoveryAuthFailure(room.code, Date.now()); return err("اللعبة في الغرفة دي بدأت خلاص أو مهلة الرجوع خلصت.", "started"); }
+          const s = room.seats[idx];
+          s.token = newToken(); // invalidate the old lost seat credential
+          s.authToken = m.authToken;
+          s.ws = ws;
+          s.connected = true;
+          clearGrace(s);
+          myRoom = room;
+          room.lastActivity = Date.now();
+          send(ws, { t: "joined", code: room.code, seat: idx, token: s.token, size: room.size });
+          if (room.phase === "playing" && room.state && !room.turnDeadline) syncTurn(room);
+          broadcast(room);
+        }).catch(() => { noteRecoveryAuthFailure(room.code, Date.now()); if (ws.readyState === 1) err("مش قادر أتحقق من حسابك.", "auth-recovery-failed"); });
+        return;
+      }
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
       room.seats[free] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
@@ -1943,6 +2030,9 @@ if (require.main === module) {
 }
 module.exports = {
   recordMatchForSeat, publicState, SERVER_VERSION,
+  // V157 review: test hooks for the frozen recording outcome.
+  recordFinishedMatch, recordingPlan, recordingOutcome, reservedSeatForAccount, hasReservableSeat,
+  recoveryAuthBlocked, noteRecoveryAuthFailure,
   // Server v25 test hooks: the rematch-consent state machine.
   rematchAsk, rematchAnswer, rematchNeeded, rematchMaybeStart,
   // Server v20 test/observability hooks: the records state for /health
