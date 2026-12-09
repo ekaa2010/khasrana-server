@@ -51,7 +51,7 @@ T.forEach((t, k) => {
 -- Corpus generated in-DB over the diff-test codepoint selection; compare each block row to counts-expected.json[${k}].
 with cps as (
   select c from generate_series(1, 1114111) as c
-  where not (c between 55296 and 57343) and (c <= 65535 or c < 131072 or (c >= 917504 and c < 917760))
+  where not (c between 55296 and 57343) and (c <= 65535 or c < 131072 or (c >= 917504 and c < 918016))
 ), s as (
   select c, ${["('x' || chr(c) || 'fucky')", "('ك' || chr(c) || 'س')", "('نيك' || chr(c))", "('fu' || chr(c) || 'ck')"][k]} as str from cps
 )
@@ -72,7 +72,7 @@ const cps = new Set();
   const tok = cls.match(/\\U[0-9a-f]{8}|\\u[0-9a-f]{4}/g) || [];
   for (const t of tok) { const v = parseInt(t.slice(2), 16); for (const d of [-1, 0, 1]) { const c = v + d; if (c >= 1 && c <= 0x10FFFF && !(c >= 0xD800 && c <= 0xDFFF)) cps.add(c); } }
   for (let c = 0x10000; c <= 0x10FFFF; c += 16) if (inClass.test(String.fromCodePoint(c))) cps.add(c);
-  for (let c = 1; c <= 0xFFFF; c += 997) cps.add(c); // sparse BMP interior sample
+  for (let c = 1; c <= 0xFFFF; c += 997) { if (!(c >= 0xD800 && c <= 0xDFFF)) cps.add(c); } // sparse BMP interior sample (surrogates excluded: chr() cannot encode them)
 }
 const maskOf = (c) => {
   const ch = String.fromCodePoint(c); let mask = 0;
