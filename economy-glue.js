@@ -125,7 +125,8 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
 let singleton=createGlue();
 function init(sbUrl,serviceKey){
  if(process.env.ECONOMY_ENABLED!=='1'||!serviceKey){console.log('[econ] disabled');return null}
- if(sbUrl!=='https://ooyloaobatemfguiwyew.supabase.co'){console.warn('[econ] wrong production project');return null}
+  const expectedSbUrl=process.env.KHASRANA_EXPECTED_SB_URL||'https://ooyloaobatemfguiwyew.supabase.co';
+  if(sbUrl!==expectedSbUrl){console.warn('[econ] unexpected Supabase project');return null}
  const econ=new SupabaseEconomy({url:sbUrl,key:serviceKey,royalEnabled:false});
  singleton=createGlue({econ,requireHealth:true,publicRoomStaging:process.env.ECONOMY_PUBLIC_REWARD_ENABLED==='1',fxStaging:process.env.ECONOMY_FX_ENABLED==='1'});
  setInterval(()=>void singleton.flushOutbox(),30000).unref();void singleton.flushOutbox();return econ
