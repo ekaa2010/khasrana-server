@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 156;
+const SERVER_VERSION = 157;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -141,6 +141,16 @@ function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 // environment variable SUPABASE_SERVICE_KEY: never in code, never in a
 // repo, never in a log. Without it the server falls back to the old
 // player-token writes (and warns once at startup).
+// V157 closure (F1): staging must never silently fall back to the PRODUCTION Supabase project.
+// Production leaves KHASRANA_ENV unset and behaves exactly as before. A staging deploy sets KHASRANA_ENV=staging and then
+// MUST provide KHASRANA_SB_URL + KHASRANA_SB_ANON explicitly, and the URL must not be the production project.
+if (process.env.KHASRANA_ENV === "staging") {
+  const u = process.env.KHASRANA_SB_URL || "", k = process.env.KHASRANA_SB_ANON || "";
+  if (!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(u) || !k || /ooyloaobatemfguiwyew/.test(u) || /ooyloaobatemfguiwyew/.test(Buffer.from((k.split(".")[1] || ""), "base64").toString("utf8"))) {
+    console.error("[env-guard] KHASRANA_ENV=staging requires KHASRANA_SB_URL and KHASRANA_SB_ANON for a NON-production Supabase project. Refusing to start.");
+    process.exit(78);
+  }
+}
 const SB_URL = process.env.KHASRANA_SB_URL || "https://ooyloaobatemfguiwyew.supabase.co";
 const SB_ANON = process.env.KHASRANA_SB_ANON || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
 const SB_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
@@ -175,17 +185,64 @@ const tokenCache = new Map();
 // removes them periodically and caps the cache so a flood of distinct
 // tokens cannot grow it without bound — oldest entries evicted first.
 const TOKEN_CACHE_CAP = 5000;
-async function validateToken(token) {
-  if (!token || typeof token !== "string" || token.length < 20) return null;
-  const hit = tokenCache.get(token);
-  if (hit && hit.exp > Date.now()) return hit.userId;
+// V157 (R1-R3): validateTokenDetailed distinguishes "the auth service said
+// this token is invalid" from "we could not reach it" and supports a hard
+// timeout. validateToken keeps its exact historical contract (uid or null,
+// no timeout) for every other caller.
+// V157 (Moss fix, post-ChatGPT-review): the positive token cache must never
+// outlive the credential itself. The cache TTL alone is not enough — a JWT
+// whose own exp has passed must be rejected by EVERY fast path (the cache
+// in validateTokenDetailed and the cachedUserId peek), even while its cache
+// entry is still inside the 5-minute TTL. The decoded exp is used ONLY as
+// an additional expiry gate: identity still comes exclusively from a live
+// /auth/v1/user response (cached under the exact token bytes) — an
+// unverified payload never establishes who the caller is. A token whose
+// payload cannot be decoded fails closed here and is decided by the live
+// validation below, exactly as before.
+function jwtExpMs(token) {
   try {
-    const r = await fetch(SB_URL + "/auth/v1/user", { headers: { apikey: SB_ANON, Authorization: "Bearer " + token } });
-    if (!r.ok) return null;
+    const p = String(token).split(".");
+    if (p.length !== 3) return null;
+    const c = JSON.parse(Buffer.from(p[1], "base64url").toString("utf8"));
+    return typeof c.exp === "number" && isFinite(c.exp) ? c.exp * 1000 : null;
+  } catch { return null; }
+}
+async function validateTokenDetailed(token, timeoutMs) {
+  if (!token || typeof token !== "string" || token.length < 20) return { uid: null, status: "invalid" };
+  const now0 = Date.now();
+  const hit = tokenCache.get(token);
+  if (hit && hit.exp > now0) {
+    if (jwtNotExpired(token, now0)) return { uid: hit.userId, status: "ok", cached: true };
+    tokenCache.delete(token); // credential expired: never serve it from cache
+  }
+  try {
+    const init = { headers: { apikey: SB_ANON, Authorization: "Bearer " + token } };
+    if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
+    const r = await fetch(SB_URL + "/auth/v1/user", init);
+    if (r.status >= 500 || r.status === 429) return { uid: null, status: "unavailable" };
+    if (!r.ok) return { uid: null, status: "invalid" };
     const u = await r.json();
-    if (u && u.id) { tokenCache.set(token, { userId: u.id, exp: Date.now() + 5 * 60 * 1000 }); return u.id; }
-  } catch (e) { /* auth service unreachable: play on without an account */ }
-  return null;
+    if (u && u.id) {
+      // Cap the entry at the token's own expiry so it can never outlive it.
+      const expMs = jwtExpMs(token);
+      const cap = expMs !== null ? Math.min(Date.now() + 5 * 60 * 1000, expMs) : Date.now() + 5 * 60 * 1000;
+      tokenCache.set(token, { userId: u.id, exp: cap });
+      return { uid: u.id, status: "ok" };
+    }
+    return { uid: null, status: "invalid" };
+  } catch (e) { /* auth service unreachable / timed out: play on without an account */ }
+  return { uid: null, status: "unavailable" };
+}
+async function validateToken(token) {
+  return (await validateTokenDetailed(token, 0)).uid;
+}
+// Positive-cache peek: NEVER dispatches a request. Honours the token's own
+// expiry as well as the cache TTL (see jwtExpMs note above).
+function cachedUserId(token) {
+  if (!token || typeof token !== "string") return null;
+  const now = Date.now();
+  const hit = tokenCache.get(token);
+  return hit && hit.exp > now && jwtNotExpired(token, now) ? hit.userId : null;
 }
 function attachAuth(room, idx, m) {
   const s = room.seats[idx];
@@ -198,11 +255,13 @@ function attachAuth(room, idx, m) {
     // occupied by the same member when it returns — otherwise a slow
     // check could stamp the previous occupant's account onto a new one.
     const mid = s.memberId;
-    validateToken(s.authToken).then((uid) => {
+    const tokenSent = s.authToken;
+    validateToken(tokenSent).then((uid) => {
       if (!uid) { console.warn("[auth] token validation failed — seat stays unbound (room " + room.code + " seat " + idx + ")"); return; }
       const cur = room.seats[idx];
       if (!cur || cur.memberId !== mid) return;
       cur.userId = uid;
+      cur.verifiedAuth = { token: tokenSent, uid }; // exactly the string the auth service just accepted
       if (room.phase === "lobby") broadcastLobby(room); else if (room.state) broadcast(room);
     });
   }
@@ -1174,8 +1233,129 @@ function recordingPlan(room, totals) {
 // Record a naturally finished match for every seat, per the plan.
 // Called only from applyPlay at matchOver (room.recorded guards the
 // once-only firing); a match that never completes records nothing.
+// Pure helpers inserted into server.js by apply_patch.py.
+// Keep the already-approved departure rule and actual engine totals intact.
+function recordingOutcome(room, totals, plan) {
+  const results = room.seats.map((seat, i) => {
+    const opts = plan.perSeat[i];
+    if (opts && opts.skip) return 'skip';
+    if (opts && opts.forceResult) return opts.forceResult;
+    if (plan.winnerSeat >= 0) return i === plan.winnerSeat ? 'win' : 'loss';
+    const tieMin = opts && typeof opts.tieMin === 'number' ? opts.tieMin : Math.min(...totals);
+    return totals[i] === tieMin ? 'tie' : 'loss';
+  });
+  return { winnerSeat: plan.winnerSeat, results, departureAdjusted: room.seats.some(s => s && s.departed) };
+}
+// REVIEW FIX (Claude): cheap pre-check so a join against a started room only
+// costs an outbound auth call when some human seat is actually reserved
+// (disconnected, bound to an account, still inside its grace).
+function hasReservableSeat(room, now, graceMs) {
+  return !!room && ['playing','roundOver','matchOver'].includes(room.phase) && room.seats.some((s) =>
+    s && s.userId && !s.bot && !s.departed && !s.connected && !s.ws && s.token && typeof s.dcAt === 'number' && now >= s.dcAt && now - s.dcAt < graceMs);
+}
+// ---- V157 recovery-auth admission (R1-R3, reviewed fix) ----------------------
+// Code+account recovery of a reserved seat needs the caller's identity.
+// Three ways to obtain it, cheapest first, and only the last costs anything:
+//   1. TRUSTED OWNER: the presented token is byte-identical to the token the
+//      seat itself was bound with after a successful auth-service check, and
+//      its (signed) exp has not passed. No request, no budget.
+//   2. POSITIVE CACHE: validateToken's 5-minute cache. No request, no budget.
+//   3. FRESH / ROTATED TOKEN: one outbound /auth/v1/user call. Admission is
+//      decided and the quota RESERVED synchronously, before the request is
+//      dispatched, so N concurrent joins cannot all pass a check that is only
+//      updated when responses return. Dispatches are counted whatever happens
+//      afterwards (socket closed, room destroyed, late or failed response).
+// Limits (env-overridable for tests): per socket 1 in flight; per room
+// RA_ROOM_INFLIGHT in flight and RA_ROOM_MAX dispatches per window; global
+// RA_GLOBAL_INFLIGHT in flight and RA_GLOBAL_MAX per window; each request has
+// a hard timeout. Identical tokens in flight share ONE request (single-flight).
+// Room-local counters live on the room object, so they die with the room and
+// can never leak onto a reused room code. Nothing here is keyed by a raw token
+// except the bounded in-flight map, which is emptied when each request settles.
+// Exhaustion only refuses step 3 (error code "recovery-busy"); steps 1-2 and
+// the plain seat-token rejoin are never affected. A fresh token under global
+// exhaustion is refused until the window rolls: unavoidable without verifying
+// the JWT locally (the project signs HS256 with a secret this server does not
+// hold, and local verification would also ignore revocation).
+const envInt = (k, d, lo) => Math.max(lo, parseInt(process.env[k] || "", 10) || d);
+const RA_ROOM_INFLIGHT = envInt("KHASRANA_RA_ROOM_INFLIGHT", 2, 1);
+const RA_GLOBAL_INFLIGHT = envInt("KHASRANA_RA_GLOBAL_INFLIGHT", 16, 1);
+const RA_ROOM_MAX = envInt("KHASRANA_RA_ROOM_MAX", 12, 1);
+const RA_GLOBAL_MAX = envInt("KHASRANA_RA_GLOBAL_MAX", 240, 1);
+const RA_WINDOW_MS = envInt("KHASRANA_RA_WINDOW_MS", 60000, 250);
+const RA_TIMEOUT_MS = envInt("KHASRANA_RA_TIMEOUT_MS", 4000, 50);
+const raGlobal = { windowStart: 0, dispatched: 0, inflight: 0, maxInflight: 0, totalDispatched: 0 };
+const raFlights = new Map(); // token -> { promise, startedAt }
+function raRoomState(room) {
+  return room.recoveryAuth || (room.recoveryAuth = { windowStart: 0, dispatched: 0, inflight: 0 });
+}
+// Synchronous admission: returns null when admitted (quota already reserved),
+// otherwise the refusal reason.
+function recoveryAdmit(room, now) {
+  const r = raRoomState(room);
+  if (now - r.windowStart >= RA_WINDOW_MS) { r.windowStart = now; r.dispatched = 0; }
+  if (now - raGlobal.windowStart >= RA_WINDOW_MS) { raGlobal.windowStart = now; raGlobal.dispatched = 0; }
+  if (r.inflight >= RA_ROOM_INFLIGHT || r.dispatched >= RA_ROOM_MAX) return "room";
+  if (raGlobal.inflight >= RA_GLOBAL_INFLIGHT || raGlobal.dispatched >= RA_GLOBAL_MAX) return "global";
+  r.inflight++; r.dispatched++;
+  raGlobal.inflight++; raGlobal.dispatched++; raGlobal.totalDispatched++;
+  if (raGlobal.inflight > raGlobal.maxInflight) raGlobal.maxInflight = raGlobal.inflight;
+  return null;
+}
+function recoveryRelease(room) {
+  const r = room.recoveryAuth;
+  if (r && r.inflight > 0) r.inflight--;
+  if (raGlobal.inflight > 0) raGlobal.inflight--;
+}
+// -> { flight } (shared or new) or { refused: "room" | "global" }
+function recoveryValidate(room, token, now) {
+  const shared = raFlights.get(token);
+  if (shared) return { flight: shared.promise, shared: true };
+  const why = recoveryAdmit(room, now);
+  if (why) return { refused: why };
+  const promise = validateTokenDetailed(token, RA_TIMEOUT_MS).catch(() => ({ uid: null, status: "unavailable" })).finally(() => {
+    recoveryRelease(room);
+    raFlights.delete(token);
+  });
+  raFlights.set(token, { promise, startedAt: now });
+  return { flight: promise, shared: false };
+}
+function jwtNotExpired(token, now) {
+  try {
+    const p = String(token).split(".");
+    if (p.length !== 3) return false;
+    const c = JSON.parse(Buffer.from(p[1], "base64url").toString("utf8"));
+    return typeof c.exp === "number" && c.exp * 1000 > now;
+  } catch { return false; }
+}
+function sameToken(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const x = Buffer.from(a), y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+// Seat index when `token` is the very token this reserved seat was bound with.
+function trustedOwnerSeat(room, token, now, graceMs) {
+  for (let i = 0; i < room.seats.length; i++) {
+    const s = room.seats[i];
+    if (!s || !s.verifiedAuth || !s.userId || s.verifiedAuth.uid !== s.userId) continue;
+    if (!sameToken(s.verifiedAuth.token, token)) continue;
+    if (!jwtNotExpired(token, now)) return -1;
+    return reservedSeatForAccount(room, s.userId, now, graceMs) === i ? i : -1;
+  }
+  return -1;
+}
+function reservedSeatForAccount(room, uid, now, graceMs) {
+  if (!uid || !room || !['playing','roundOver','matchOver'].includes(room.phase)) return -1;
+  const matches = room.seats.map((s,i) => s && s.userId === uid ? i : -1).filter(i => i >= 0);
+  if (matches.length !== 1) return -1;
+  const idx = matches[0], s = room.seats[idx];
+  return !s.bot && !s.departed && !s.connected && !s.ws && s.token && typeof s.dcAt === 'number' && now >= s.dcAt && now - s.dcAt < graceMs ? idx : -1;
+}
+
 function recordFinishedMatch(room, totals) {
   const plan = recordingPlan(room, totals);
+  // V157: freeze the recording decision before async persistence and broadcast.
+  if (room.summary) room.summary.recording = recordingOutcome(room, totals, plan);
   for (let i = 0; i < room.seats.length; i++) {
     recordMatchForSeat(room, i, totals, plan.winnerSeat, room.matchKey, plan.perSeat[i]);
   }
@@ -1525,6 +1705,7 @@ function sweepLifecycle() {
     tokenCache.delete(oldest);
     tokensReaped++;
   }
+  for (const [tk, f] of raFlights) { if (now - f.startedAt > RA_TIMEOUT_MS * 3) raFlights.delete(tk); }
   for (const [ip, arr] of joinFailures) {
     const fresh = arr.filter((t) => now - t < 60 * 1000);
     if (!fresh.length) { joinFailures.delete(ip); joinIpsReaped++; }
@@ -1558,6 +1739,21 @@ wss.on("connection", (ws, req) => {
   let msgWindowStart = Date.now();
   let msgCount = 0;
 
+  // Completes a verified recovery: rotate the seat credential, bind the socket.
+  function finishRecovery(sock, room, idx, tokenIn) {
+    const s = room.seats[idx];
+    s.token = newToken(); // invalidate the old lost seat credential
+    s.authToken = tokenIn;
+    s.verifiedAuth = { token: tokenIn, uid: s.userId };
+    s.ws = sock;
+    s.connected = true;
+    clearGrace(s);
+    myRoom = room;
+    room.lastActivity = Date.now();
+    send(sock, { t: "joined", code: room.code, seat: idx, token: s.token, size: room.size });
+    if (room.phase === "playing" && room.state && !room.turnDeadline) syncTurn(room);
+    broadcast(room);
+  }
   ws.on("message", (raw) => {
     const nowMs = Date.now();
     if (nowMs - msgWindowStart >= MSG_RATE_WINDOW_MS) { msgWindowStart = nowMs; msgCount = 0; }
@@ -1627,7 +1823,39 @@ wss.on("connection", (ws, req) => {
         if (noteJoinFailure(clientIp)) { try { ws.close(); } catch { } }
         return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room");
       }
-      if (room.phase !== "lobby") return err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+      if (room.phase !== "lobby") {
+        const STARTED = () => err("اللعبة في الغرفة دي بدأت خلاص.", "started");
+        const tokenIn = m.authToken;
+        if (typeof tokenIn !== "string" || !tokenIn || tokenIn.length > 2000) return STARTED();
+        const t0 = Date.now();
+        if (!hasReservableSeat(room, t0, GRACE_MS)) return STARTED();
+        if (myRoom && seatOf(myRoom, ws) >= 0) return err("مش قادر أرجعك للغرفة دي.", "already-in-room");
+        // Steps 1-2: identity already established locally; no request, no budget.
+        const own = trustedOwnerSeat(room, tokenIn, t0, GRACE_MS);
+        if (own >= 0) { finishRecovery(ws, room, own, tokenIn); return; }
+        const cachedUid = cachedUserId(tokenIn);
+        if (cachedUid) {
+          const idx = reservedSeatForAccount(room, cachedUid, t0, GRACE_MS);
+          if (idx < 0) return err("اللعبة في الغرفة دي بدأت خلاص أو مهلة الرجوع خلصت.", "started"); // ownership refusal
+          finishRecovery(ws, room, idx, tokenIn); return;
+        }
+        // Step 3: fresh or rotated token — one bounded outbound check.
+        if (ws.raPending) return err("استنى لحظة — بنتحقق من حسابك.", "recovery-busy");
+        const started = recoveryValidate(room, tokenIn, t0);
+        if (started.refused) return err("السيرفر مشغول دلوقتي — جرّب ترجع تاني بعد ثواني.", "recovery-busy");
+        ws.raPending = true;
+        started.flight.then((res) => {
+          ws.raPending = false;
+          if (ws.readyState !== 1) return; // abandoned: already counted at dispatch, result cached by the validator
+          if (rooms.get(room.code) !== room) return err("الغرفة دي مش موجودة — اتأكد من الكود.", "no-room"); // destroyed / code reused
+          if (myRoom && seatOf(myRoom, ws) >= 0) return err("مش قادر أرجعك للغرفة دي.", "already-in-room");
+          if (res.status !== "ok") return err("مش قادر أتحقق من حسابك.", "auth-recovery-failed"); // authentication failure / unavailable
+          const idx = reservedSeatForAccount(room, res.uid, Date.now(), GRACE_MS);
+          if (idx < 0) return err("اللعبة في الغرفة دي بدأت خلاص أو مهلة الرجوع خلصت.", "started"); // authenticated, not the owner
+          finishRecovery(ws, room, idx, tokenIn);
+        });
+        return;
+      }
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
       room.seats[free] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
@@ -1802,10 +2030,11 @@ wss.on("connection", (ws, req) => {
         if (!s.userId) {
           s.authToken = String(m.authToken).slice(0, 2000);
           const mid = s.memberId;
-          validateToken(s.authToken).then((uid) => {
+          const tokenSentP = s.authToken;
+          validateToken(tokenSentP).then((uid) => {
             if (!uid) { console.warn("[auth] token validation failed on play — seat stays unbound (room " + room.code + " seat " + seat + ")"); return; }
             const cur = room.seats[seat];
-            if (cur && cur.memberId === mid) cur.userId = uid;
+            if (cur && cur.memberId === mid) { cur.userId = uid; cur.verifiedAuth = { token: tokenSentP, uid }; }
           });
         }
       }
@@ -1946,6 +2175,10 @@ if (require.main === module) {
 }
 module.exports = {
   recordMatchForSeat, publicState, SERVER_VERSION,
+  // V157 review: test hooks for the frozen recording outcome.
+  recordFinishedMatch, recordingPlan, recordingOutcome, reservedSeatForAccount, hasReservableSeat,
+  httpServer: server, destroyRoom, GRACE_MS,
+  recoveryAdmit, recoveryRelease, recoveryValidate, trustedOwnerSeat, validateTokenDetailed, cachedUserId, raGlobal, raFlights,
   // Server v25 test hooks: the rematch-consent state machine.
   rematchAsk, rematchAnswer, rematchNeeded, rematchMaybeStart,
   // Server v20 test/observability hooks: the records state for /health
@@ -1968,4 +2201,7 @@ module.exports = {
   // departure (disconnect, grace expiry, rejoin).
   matchProgress, recordingPlan, recordFinishedMatch, DEPARTURE_LOSS_THRESHOLD,
   markDisconnected, expireGrace, clearGrace, startMatch,
+  // V157 closure: test-only hooks (module exports; not reachable over the network)
+  // used by test-v157-lifecycle.js to drive legal plays deterministically.
+  applyPlay, fallbackCardId,
 };
