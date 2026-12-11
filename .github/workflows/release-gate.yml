@@ -1,0 +1,26 @@
+# Copy to .github/workflows/release-gate.yml in khasrana-server. Release-blocking: all jobs must pass before any promotion.
+name: release-gate
+on: [push, pull_request]
+jobs:
+  parity-v4:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: pg, POSTGRES_USER: postgres }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 10
+    env: { PGHOST: localhost, PGPORT: "5432", PGUSER: postgres, PGPASSWORD: pg }
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I parity-v4/test_compare4.py          # 50 negative/positive comparator tests
+      - run: bash parity-v4/cleanroom.sh                    # schema+seed reproducibility, A vs B identical
+      - run: python3 -I parity-v4/test_live_drift.py        # real catalog-mutation drift tests
+  server-suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm ci && node run-tests.js
