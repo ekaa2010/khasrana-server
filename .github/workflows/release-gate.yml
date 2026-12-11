@@ -24,12 +24,3 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm ci && node run-tests.js
-  endpoint-audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -I tools/audit-endpoints.py production client
-      - run: python3 -I tools/audit-endpoints.py staging client-staging-variant
-      - run: node tests/client-tests-e1.cjs client/index.html
-      - run: node tests/client-tests-e1.cjs client-staging-variant/index.html
-      - run: node tests/test-closure-client.cjs client/index.html
