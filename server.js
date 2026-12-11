@@ -141,6 +141,16 @@ function cleanAvatar(a) { return AVATARS.includes(a) ? a : null; }
 // environment variable SUPABASE_SERVICE_KEY: never in code, never in a
 // repo, never in a log. Without it the server falls back to the old
 // player-token writes (and warns once at startup).
+// V157 closure (F1): staging must never silently fall back to the PRODUCTION Supabase project.
+// Production leaves KHASRANA_ENV unset and behaves exactly as before. A staging deploy sets KHASRANA_ENV=staging and then
+// MUST provide KHASRANA_SB_URL + KHASRANA_SB_ANON explicitly, and the URL must not be the production project.
+if (process.env.KHASRANA_ENV === "staging") {
+  const u = process.env.KHASRANA_SB_URL || "", k = process.env.KHASRANA_SB_ANON || "";
+  if (!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(u) || !k || /ooyloaobatemfguiwyew/.test(u) || /ooyloaobatemfguiwyew/.test(Buffer.from((k.split(".")[1] || ""), "base64").toString("utf8"))) {
+    console.error("[env-guard] KHASRANA_ENV=staging requires KHASRANA_SB_URL and KHASRANA_SB_ANON for a NON-production Supabase project. Refusing to start.");
+    process.exit(78);
+  }
+}
 const SB_URL = process.env.KHASRANA_SB_URL || "https://ooyloaobatemfguiwyew.supabase.co";
 const SB_ANON = process.env.KHASRANA_SB_ANON || "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9veWxvYW9iYXRlbWZndWl3eWV3Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5NDUzOTUsImV4cCI6MjExMTUyMTM5NX0.DUjRx-IZKMy2FxA8z6lkFIRvlC7dAGkY2sNJudBrTUQ";
 const SB_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || "";
