@@ -1,0 +1,35 @@
+{
+ "rollup": {
+  "types": "99914b932bd37a50b983c5e7c90ae93b",
+  "tables": "06d68a0298100524dbb25e92797a80a9",
+  "schemas": "3f625d20e68cb394028c53cb563ee1cd",
+  "functions": "3c13e62f8cfcd3dd9a3baadadf92e720",
+  "sequences": "4298a30251f5eef813787ab7d666d066",
+  "default_acl": "d235769ad41c5d71ad0f7467fc7daab2",
+  "seed_catalog": "c4853d3f8401ac62aa6a81375d49ef7a"
+ },
+ "table_rollup": {
+  "kh_econ.daily": "b235c4f2342ac8393f93f48064c072e4",
+  "kh_econ.ledger": "760c019eeb79637f805b80ae67ce0b48",
+  "kh_econ.wallet": "e51039ba1c828049f1bd213bf21029aa",
+  "public.matches": "79367c2bee1ee0e33be7a5b385e78177",
+  "kh_econ.catalog": "d52c59f9e1fa55a2b7556df2a50eeaac",
+  "kh_econ.entrant": "bb619c4be300e483d6137cff26c4604b",
+  "kh_econ.payment": "67b7fadf021863a1f5db5237b09cbcd1",
+  "public.profiles": "b6162b9d67a01a18f92bd74bc0075ae2",
+  "kh_econ.activity": "38376908ccc6a2685c25e03f2202997b",
+  "kh_econ.inventory": "dac981ccd2df281a0716bb81d15ea800",
+  "kh_econ.operation": "9c2531619290d697dd0c00c3cb65f109",
+  "kh_econ.fx_receipt": "aedd5d5fc085fb7812593fc5b65dbe10",
+  "kh_econ.royal_seat": "6dbe374a04385c8fc727b97eb46b3b56",
+  "kh_econ.tournament": "11f8f34d7b58c7ce195ec2529c1e4578",
+  "public.friendships": "77eafc3332d3708e923f4d1b5b37e8d7",
+  "kh_econ.match_claim": "fe7cffa9e869193c129113ff26a568ab",
+  "kh_econ.royal_match": "cd44ffe81069eb2eeaf692b6f2d2a881",
+  "public.ranked_stats": "efd399d1bb99a29b47545834b44a5c37",
+  "kh_econ.pending_free": "11774085c6fcaf24b2f3ee04da0418af",
+  "kh_econ.release_v153": "58c14df921a099657c0748f0c12ccb8c",
+  "public.ranked_applied": "5c70b4a881f2d2edf26a4d1fbb96fe21",
+  "public.pending_records": "4f12ee4bd72a64d70c51ae3985a227fa"
+ }
+}

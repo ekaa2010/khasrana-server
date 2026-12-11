@@ -1,0 +1,7 @@
+[
+  {"path": "tables/public.profiles/constraints/profiles_username_shape",
+   "prod": "\"74311f8a7093c4554018266baa3055a9\"",
+   "staging": "\"bf3b2bba931517a6379204993e1d2a5d\"",
+   "reason": "Deparse grouping only: production prints ((A AND B) AND C), staging prints (A AND B AND C). Regex literal byte-identical, bounds 3..20 identical (independently verified 2026-12-11 by Claude: literals equal, strings equal after removing parentheses only). Applies to this ONE constraint and these two exact hashes; any other value fails.",
+   "approved_by": "reviewed: Moss audit 2026-12-10 + Claude 2026-12-11"}
+]
