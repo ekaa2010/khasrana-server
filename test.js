@@ -9,12 +9,25 @@ const ok = (cond, label) => { console.log((cond ? "PASS" : "FAIL") + "  " + labe
 function bot(name) {
   return new Promise((resolve) => {
     const ws = new WebSocket(URL, process.env.TEST_URL ? { agent: new (require("https-proxy-agent").HttpsProxyAgent)(process.env.https_proxy || process.env.HTTPS_PROXY) } : {});
-    const b = { name, ws, seat: -1, token: null, code: null, state: null, errors: [] };
+    const b = { name, ws, seat: -1, token: null, code: null, state: null, errors: [], rejections: [], waitFresh: false, fp: null, exhaustions: 0, lastPlayed: null };
     ws.on("message", (raw) => {
       const m = JSON.parse(raw.toString());
       if (m.t === "joined") { b.seat = m.seat; b.token = m.token; b.code = m.code; }
-      if (m.t === "error") { b.errors.push(m); if (b.state) setTimeout(() => onState(b), 5); }
-      if (m.t === "state") { b.state = m; if (!b.firstState && m.phase === "playing") b.firstState = m; onState(b); }
+      if (m.t === "error") {
+        b.errors.push(m);
+        b.rejections.push({ code: m.code || "?", cardId: b.lastPlayed, fp: b.fp });
+        if (m.code === "not-turn") {
+          if (b.lastPlayed != null && b.tried) b.tried.delete(b.lastPlayed);
+          b.waitFresh = true; // stale view: only a fresh state may drive the next play
+        } else if (b.state) setTimeout(() => onState(b), 5);
+      }
+      if (m.t === "state") {
+        b.state = m;
+        const fp = [m.phase, m.round, m.turn, (m.floor || []).map((c) => c.id).join(","), (m.yourHand || []).map((c) => c.id).join(",")].join("|");
+        if (fp !== b.fp) { b.fp = fp; b.waitFresh = false; }
+        if (!b.firstState && m.phase === "playing") b.firstState = m;
+        onState(b);
+      }
       if (m.t === "lobby") b.lobby = m;
     });
     ws.on("open", () => resolve(b));
@@ -29,6 +42,7 @@ function onState(b) {
   // privacy: nobody else's cards may ever appear
   if (s.players) s.players.forEach((p) => { if (p.hand) { ok(false, "privacy leak: players[].hand present"); phase = "done"; } });
   if (s.phase === "playing" && s.turn === s.yourSeat) {
+    if (b.waitFresh) return; // a not-turn rejection said our view is stale; wait for fresh state
     const hand = s.yourHand;
     if (!hand.length) return;
     const sig = s.round + ":" + hand.map((c) => c.id).join(",");
@@ -39,10 +53,26 @@ function onState(b) {
       const ordered = hand.filter((c) => !(c.rank === "J" || (c.rank === "7" && c.suit === 2)))
         .concat(hand.filter((c) => c.rank === "J" || (c.rank === "7" && c.suit === 2)));
       const next = ordered.find((c) => !b.tried.has(c.id));
-      if (!next) return; // every card rejected — a real bug; the timeout will catch it
+      if (!next) {
+        // Every card in hand was rejected under this state. Do not go silent:
+        // once, wait for a fresh state and retry with a clean slate (bounded,
+        // state-aware). A second exhaustion is a real failure — report the
+        // recorded rejections and fail instead of stalling to the watchdog.
+        b.exhaustions++;
+        if (b.exhaustions >= 2) {
+          ok(false, "bot " + b.name + " exhausted all cards twice; rejections: " + JSON.stringify(b.rejections.slice(-8)));
+          phase = "done";
+          finish();
+          return;
+        }
+        b.waitFresh = true;
+        b.tried = new Set();
+        return;
+      }
       cardId = next.id;
     }
     b.tried.add(cardId);
+    b.lastPlayed = cardId;
     moves++;
     setTimeout(() => b.ws.send(JSON.stringify({ t: "play", cardId })), 40);
   }
