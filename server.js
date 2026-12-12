@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 157;
+const SERVER_VERSION = 158;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -168,7 +168,7 @@ const tourneyGlue = require("./tourney-glue").createTourneyGlue({
   makeRoom: ({ size = 2, listed = false, target = 100 } = {}) => {
     const room = {
       code: newCode(), size, hostSeat: 0, phase: "lobby",
-      listed, botDifficulty: "medium", botTimer: null, theme: cleanTheme(undefined),
+      listed, botDifficulty: "medium", botTimer: null, autoAdvanceTimer: null, theme: cleanTheme(undefined),
       target, turnTime: cleanTurnTime(undefined),
       turnTimer: null, turnDeadline: null, turnEpoch: 0,
       seats: Array.from({ length: size }, () => ({ name: null, token: null, memberId: null, ws: null, connected: false, bot: false, dcAt: null, graceTimer: null })),
@@ -1388,6 +1388,7 @@ function applyPlay(room, seat, cardId, picks) {
   if (res.roundOver) {
     room.summary = res.roundOver;
     room.phase = res.roundOver.matchOver ? "matchOver" : "roundOver";
+    if (room.phase === "roundOver") maybeAutoAdvance(room);   // F-AD: bots may have finished this round with every human already gone
     room.turnDeadline = null;
     if (res.roundOver.matchOver && !room.recorded) {
       room.recorded = true;
@@ -1486,6 +1487,9 @@ function expireGrace(room, seatIdx) {
       if (s.departedProgress == null && room.state) s.departedProgress = matchProgress(room);
       s.departed = true;
       s.bot = true;
+      // F-AD: this conversion may have made the room all-bot while it waits
+      // at roundOver — the auto-advance check belongs here too (its guards
+      // re-verify phase, grace and connectedness before acting).
       s.token = null; // the seat is a bot now: the old token no longer rejoins
       s.connected = true; // bot seats report connected, like start-filled bots
       s.ws = null;
@@ -1496,6 +1500,7 @@ function expireGrace(room, seatIdx) {
       // current player's deadline stays exactly as it was — somebody
       // else's grace expiring must not hand them a fresh full clock.
       if (room.state && room.state.turn === seatIdx) syncTurn(room);
+      maybeAutoAdvance(room);   // F-AD (no-op unless the room is all-bot at roundOver)
     }
   } catch (e) {
     console.error("grace expiry failed:", e);
@@ -1576,11 +1581,15 @@ function maybeBotTurn(room) {
   const seat = room.state.turn;
   if (!seatAuto(room, seat)) return;
   if (room.botTimer) return;
+  const scheduledRound = room.state.round;
   room.botTimer = setTimeout(() => {
     room.botTimer = null;
     try {
       if (room.phase !== "playing" || !room.state) return;
       if (!rooms.has(room.code)) return;
+      // V158: a timer scheduled for an earlier round/epoch never plays into a later one — it re-arms for the
+      // round that is actually current instead.
+      if (room.state.round !== scheduledRound) { maybeBotTurn(room); return; }
       // Act on whoever's turn it is NOW: a stale timer must never play a
       // card for the wrong seat or out of turn — and never for a human
       // who has reconnected in the meantime.
@@ -1657,6 +1666,7 @@ const ROOM_IDLE_MS = 30 * 60 * 1000;
 function destroyRoom(room) {
   if (room.turnTimer) { clearTimeout(room.turnTimer); room.turnTimer = null; }
   if (room.botTimer) { clearTimeout(room.botTimer); room.botTimer = null; }
+  if (room.autoAdvanceTimer) { clearTimeout(room.autoAdvanceTimer); room.autoAdvanceTimer = null; }
   room.seats.forEach((s) => { if (s) clearGrace(s); });
   rooms.delete(room.code);
 }
@@ -1801,7 +1811,7 @@ wss.on("connection", (ws, req) => {
       const size = [2, 3, 4].includes(m.size) ? m.size : 2;
       const room = {
         code: newCode(), size, hostSeat: 0, phase: "lobby",
-        listed: m.listed !== false, botDifficulty: "medium", botTimer: null, theme: cleanTheme(m.theme),
+        listed: m.listed !== false, botDifficulty: "medium", botTimer: null, autoAdvanceTimer: null, theme: cleanTheme(m.theme),
         target: [50, 100, 150, 200].includes(m.target) ? m.target : 100,
         turnTime: cleanTurnTime(m.turnTime),
         turnTimer: null, turnDeadline: null, turnEpoch: 0,
@@ -2044,13 +2054,7 @@ wss.on("connection", (ws, req) => {
     }
 
     if (m.t === "nextRound") {
-      if (room.phase !== "roundOver" || !room.state) return;
-      room.summary = null;
-      room.lastEvent = null;
-      engine.startRound(room.state);
-      room.phase = "playing";
-      syncTurn(room);
-      broadcast(room);
+      advanceRound(room, seat, ws, m.round);
       return;
     }
 
@@ -2132,6 +2136,73 @@ wss.on("connection", (ws, req) => {
     }
   });
 });
+
+// V158: the ONE place a finished round turns into the next one. A request is honoured only when the room is
+// really waiting at roundOver (and, when a newer client names the round it is looking at, only for THAT round),
+// so a duplicate click, a stale socket or a late frame can never skip a round's score or start two rounds.
+// A request that is not honoured is answered with the authoritative state for that socket only, so a client
+// whose view is behind (reconnect, lost frame) resynchronises instead of waiting forever. Legacy clients send
+// no `round`; for them the phase check alone applies, exactly as before.
+function advanceRound(room, seat, ws, expectRound) {
+  if (!room || !room.state || seatOf(room, ws) !== seat || !room.seats[seat] || !room.seats[seat].name) return false;
+  const stale = room.phase !== "roundOver" ||
+    (Number.isInteger(expectRound) && expectRound !== room.state.round);
+  if (stale) {
+    send(ws, publicState(room, seat));   // resync only the asker; nothing else changes
+    return false;
+  }
+  transitionToNextRound(room);
+  return true;
+}
+
+// The transition itself, shared by advanceRound (a client's request) and by
+// the F-AD auto-advance below (the server taking the same step when no human
+// is left to ask). One implementation, so the two paths can never diverge.
+function transitionToNextRound(room) {
+  room.summary = null;
+  room.lastEvent = null;
+  if (room.botTimer) { clearTimeout(room.botTimer); room.botTimer = null; }   // nothing scheduled for the old round may act on the new one
+  engine.startRound(room.state);
+  room.phase = "playing";
+  syncTurn(room);
+  broadcast(room);
+}
+
+// ---- F-AD (V158): all humans departed, match not finished ----
+// A round advances only when someone asks (advanceRound above). When every
+// human has left for good, nobody can ask: bots finish the round and the
+// room used to wait at roundOver until the idle sweep destroyed it — and a
+// departed seat's >=75% forced loss was never recorded, because a match
+// that never completes records nothing. So: once EVERY seat is permanently
+// computer-controlled — a seat still inside its reclaim grace does NOT
+// count (it is not departed yet, its token still works, and the full
+// GRACE_MS is always honoured first) — and no human is connected, the
+// server takes the same transition a client would, until the match ends
+// naturally. Recording is untouched: the existing applyPlay matchOver path
+// and the v27 departure plan decide every seat (skip below 75%, exactly
+// one forced loss at/above it, finishers normally). No rematch is ever
+// started from here (this acts at roundOver only, never at matchOver).
+const AUTO_ADVANCE_MS = (() => {
+  const v = parseInt(process.env.KHASRANA_AUTO_ADVANCE_MS || "", 10);
+  return Number.isInteger(v) && v >= 0 ? v : 1500;
+})();
+function roomAllBots(room) {
+  return room.seats.every((s) => !s || !s.name || s.bot);
+}
+function maybeAutoAdvance(room) {
+  if (!room || room.phase !== "roundOver" || room.autoAdvanceTimer) return;
+  if (!roomAllBots(room)) return;   // a seat is still reserved inside its grace
+  if (room.seats.some((s) => s && s.name && !s.bot && s.connected)) return; // a human is here to ask
+  room.autoAdvanceTimer = setTimeout(() => {
+    room.autoAdvanceTimer = null;
+    if (rooms.get(room.code) !== room) return;          // room destroyed meanwhile
+    if (room.phase !== "roundOver") return;             // state already moved on
+    if (!roomAllBots(room)) return;                     // a seat was reclaimed meanwhile
+    if (room.seats.some((s) => s && s.name && !s.bot && s.connected)) return;
+    transitionToNextRound(room);
+  }, AUTO_ADVANCE_MS);
+  room.autoAdvanceTimer.unref?.();
+}
 
 function handleLeave(room, seat, ws) {
   if (room.phase === "lobby") {
