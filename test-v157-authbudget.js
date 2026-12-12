@@ -52,7 +52,7 @@ async function startedRoom(tA, tB) {
 (async () => {
   await new Promise((r) => stub.listen(0, "127.0.0.1", r));
   const env = Object.assign({}, process.env, { PORT: String(PORT), KHASRANA_SB_URL: "http://127.0.0.1:" + stub.address().port, KHASRANA_GRACE_MS: String(GRACE),
-    KHASRANA_RECOVERY_BUDGET_MS: String(BUDGET_MS),
+    KHASRANA_RA_WINDOW_MS: String(BUDGET_MS),
     KHASRANA_OUTBOX_PATH: path.join(os.tmpdir(), "v157ab-ob-" + process.pid + ".jsonl"), KHASRANA_DEADLETTER_PATH: path.join(os.tmpdir(), "v157ab-dl-" + process.pid + ".jsonl") });
   delete env.SUPABASE_SERVICE_KEY;
   const child = spawn(process.execPath, ["server.js"], { cwd: __dirname, env, stdio: "ignore" });
