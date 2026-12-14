@@ -7,7 +7,7 @@ const { spawn } = require("child_process");
 const http = require("http");
 const path = require("path");
 
-const SUITES = ["test-engine.js", "test-bitmask.js", "test-deal-fairness.js", "test-trusted-records.js", "test-idempotency.js", "test-guards.js", "test-chatfilter.js", "test.js", "test-names.js", "test-recovery.js", "test-turntimeout.js", "test-departure.js", "test-records-race.js", "test-v157-names.js", "test-v157-outcome.js", "test-v157-recovery.js", "test-v157-authadmission.js", "test-v157-cacheexpiry.js", "test-v157-lifecycle.js", "test-v157-envguard.js", "test-v157-authbudget.js", "test-fairness-oracle.js", "test-departure-boundary.js", "test-v158-roundboundary.js", "test-v158-departure.js", "test-v158-fad.js", "test-v159-econ-latency.js"];
+const SUITES = ["test-engine.js", "test-bitmask.js", "test-deal-fairness.js", "test-trusted-records.js", "test-idempotency.js", "test-guards.js", "test-chatfilter.js", "test.js", "test-names.js", "test-recovery.js", "test-turntimeout.js", "test-departure.js", "test-records-race.js", "test-v157-names.js", "test-v157-outcome.js", "test-v157-recovery.js", "test-v157-authadmission.js", "test-v157-cacheexpiry.js", "test-v157-lifecycle.js", "test-v157-envguard.js", "test-v157-authbudget.js", "test-fairness-oracle.js", "test-departure-boundary.js", "test-v158-roundboundary.js", "test-v158-departure.js", "test-v158-fad.js", "test-v159-econ-latency.js", "test-v159r2-ratelimit.js", "test-v159r2-history.js"];
 const PORT = 8080;
 
 function health() {

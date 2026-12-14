@@ -68,7 +68,27 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
    void flushOutbox();return true
   }catch(e){logger.error('[econ] settlement queue failed; NO award attempted',String(e.message));return false}
  }
- function limited(uid,op){const now=clock(),old=rate.get(uid)||{at:now,n:0};if(now-old.at>60000){old.at=now;old.n=0}old.n++;rate.set(uid,old);if(rate.size>10000){for(const [k,v] of rate){if(now-v.at>60000)rate.delete(k)}while(rate.size>10000)rate.delete(rate.keys().next().value)}return old.n>(op==='snapshot'?40:20)}
+ /* V159 R2 (F1): two independent per-ACCOUNT budgets (keyed by the authenticated uid, so extra sockets or
+    reconnects never add budget), sliding 60 s windows:
+      money — buy, daily, mission, consume_local_fx: 20 per minute (unchanged ceiling for money operations);
+      read  — snapshot, missions and any other op: 60 per minute (V158 shared ONE counter, so store/wallet reads
+              used up the purchase budget: ~9 buys/min in practice).
+    A money op whose event id is already known (completed in this process, or in flight) is a RETRY of the same
+    intent: the database answers it idempotently without charging, so it is billed to the read budget instead —
+    a player whose reply was lost can always learn the outcome even with a full money budget. */
+ const MONEY_OPS=new Set(['buy','daily','mission','consume_local_fx']),BUDGET={money:20,read:60},knownEvents=new Map();
+ function opEventKey(uid,m){return MONEY_OPS.has(m.op)&&typeof m.event==='string'&&UUID.test(m.event)?uid+'|'+m.op+'|'+m.event:null}
+ function rememberEvent(k){if(!k)return;const now=clock();knownEvents.set(k,now);if(knownEvents.size>100000){for(const [x,t] of knownEvents){if(now-t>600000)knownEvents.delete(x)}while(knownEvents.size>100000)knownEvents.delete(knownEvents.keys().next().value)}}
+ function isRetry(k){const t=k&&knownEvents.get(k);return !!t&&clock()-t<600000}
+ function limited(uid,op,m){
+  const k=m?opEventKey(uid,m):null,bucket=MONEY_OPS.has(op)&&!isRetry(k)?'money':'read',now=clock(),id=uid+'|'+bucket;
+  let w=rate.get(id);if(!w){w=[];rate.set(id,w)}
+  while(w.length&&now-w[0]>=60000)w.shift();
+  if(w.length>=BUDGET[bucket])return true;   // refused requests do not consume budget
+  w.push(now);rememberEvent(k);
+  if(rate.size>20000){for(const [x,v] of rate){if(!v.length||now-v[v.length-1]>=60000)rate.delete(x)}while(rate.size>20000)rate.delete(rate.keys().next().value)}
+  return false;
+ }
  function errorCode(e){const m=String(e?.message||e);for(const c of ['INSUFFICIENT_COINS','ALREADY_OWNED','MISSION_INCOMPLETE','NO_STOCK','BAD_EVENT','EVENT_CONFLICT','TIER_LOCKED','NO_WALLET'])if(m.includes(c))return c;return 'ECONOMY_TEMPORARY'}
  async function handleEcon(ws,m,send,validateToken){
   const reply=(o)=>send(ws,{t:'econ',req:typeof m.req==='string'?m.req.slice(0,96):'',...o});
@@ -76,7 +96,7 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   const token=typeof m.authToken==='string'&&m.authToken.length<=2000?m.authToken:'';let uid;
   try{uid=await validateToken(token)}catch{return reply({ok:false,error:'AUTH'})}
   if(!uid||!UUID.test(uid))return reply({ok:false,error:'AUTH'});
-  if(limited(uid,m.op))return reply({ok:false,error:'RATE_LIMIT'});
+  if(limited(uid,m.op,m))return reply({ok:false,error:'RATE_LIMIT'});
   try{
    let result;
    switch(m.op){
