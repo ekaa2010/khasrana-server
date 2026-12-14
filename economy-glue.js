@@ -8,6 +8,13 @@ const FX_PRODUCTS=new Set(Object.values(FX_SKU));
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,requireHealth=false,clock=()=>Date.now(),logger=console}={}){
  let flushing=false,ready=!requireHealth;const rate=new Map(),seen=new Map(),active=new Set(),pendingFree=new Map();
+ // V159: kh_econ_core('init') only creates the wallet (+ one-time welcome grant) and is idempotent. Once it has
+ // succeeded for a uid in this process the wallet exists (wallets are never deleted), so later requests skip that
+ // round trip: snapshot 2 -> 1 DB call, buy/daily 4 -> 2. A NO_WALLET answer (should never happen) re-runs init and
+ // retries the SAME idempotent event once. Bounded; lost on restart (then init simply runs again).
+ const walletReady=new Set();
+ async function ensureWallet(uid,force){if(!force&&walletReady.has(uid))return;if(typeof econ.core==='function')await econ.core('init',uid,'init');else await econ.init(uid);if(walletReady.size>=50000)walletReady.clear();walletReady.add(uid)}
+ async function withWallet(uid,fn){await ensureWallet(uid);try{return await fn()}catch(e){if(String(e?.message||e).includes('NO_WALLET')){walletReady.delete(uid);await ensureWallet(uid,true);return fn()}throw e}}
  function available(){return !!econ&&ready}
  function health(){return available()?'ready':econ?'pending':'off'}
  function withCatalog(snapshot){return {...snapshot,fxCatalogVersion:FX_CATALOG_VERSION}}
@@ -73,8 +80,8 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   try{
    let result;
    switch(m.op){
-    case 'snapshot':return reply({ok:true,snapshot:withCatalog(await econ.init(uid))});
-    case 'daily':await econ.init(uid);result=await econ.daily(uid);break;
+    case 'snapshot':{await ensureWallet(uid);let snap=await econ.snapshot(uid);if(!snap){walletReady.delete(uid);await ensureWallet(uid,true);snap=await econ.snapshot(uid)}return reply({ok:true,snapshot:withCatalog(snap)})}
+    case 'daily':result=await withWallet(uid,()=>econ.daily(uid));break;
     case 'missions':return reply({ok:true,missions:await econ.rpc('kh_econ_missions',{u:uid})});
     case 'mission':if(!['daily_play3','daily_win2','weekly_play20'].includes(m.mission))return reply({ok:false,error:'BAD_MISSION'});result=await econ.mission(uid,m.mission);break;
     case 'tutorial':return reply({ok:false,error:'SERVER_EVIDENCE_REQUIRED'});
@@ -86,7 +93,7 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
      if(!fxStaging||!BUYABLE.includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
      if(FX_PRODUCTS.has(m.sku)&&m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||'')||![1,5,10,25].includes(m.qty))return reply({ok:false,error:'BAD_BUY'});
-     await econ.init(uid);result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
+     result=await withWallet(uid,()=>econ.buy(uid,m.sku,m.qty,'buy:'+m.event));break
     }
     case 'consume_local_fx':{
      // CPU play is local, never evidence for a reward or a match result.
