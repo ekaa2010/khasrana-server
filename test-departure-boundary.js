@@ -162,6 +162,46 @@ function unregister(room) { srv._internals.rooms.delete(room.code); room.seats.f
     unregister(room);
   }
 
+  // --- Boundary C: departure at 76% -> recorded LOSS (added for the V159 final gate, 2026-12-15)
+  console.log("--- boundary C: 76% ---");
+  {
+    const room = makeRoom([
+      { name: "A", userId: "user-b76a" }, { name: "B", userId: "user-b76b" }, { name: "C", userId: "user-b76c" },
+    ], { boardTotals: [76, 40, 20], turn: 1 });
+    register(room);
+    srv.markDisconnected(room, 0);
+    check("C: progress stamped 0.76", room.seats[0].departedProgress === 0.76, "got " + room.seats[0].departedProgress);
+    srv.expireGrace(room, 0);
+    srv.recordFinishedMatch(room, [80, 60, 30]);
+    await settle(room.matchKey, 3);
+    const rows = rowsFor(room.matchKey);
+    const aRow = rows.find((r) => r.user_id === "user-b76a");
+    check("C: three rows recorded (departed seat included at 76%)", rows.length === 3, "got " + rows.length);
+    check("C: departed seat's own row is a LOSS", !!aRow && aRow.result === "loss", JSON.stringify(aRow));
+    check("C: ranked loss lands for the departed seat", stats("user-b76a").losses === 1 && stats("user-b76a").played === 1);
+    unregister(room);
+  }
+
+  // --- Boundary D: departure at 90% -> recorded LOSS (added for the V159 final gate, 2026-12-15)
+  console.log("--- boundary D: 90% ---");
+  {
+    const room = makeRoom([
+      { name: "A", userId: "user-b90a" }, { name: "B", userId: "user-b90b" }, { name: "C", userId: "user-b90c" },
+    ], { boardTotals: [90, 40, 20], turn: 1 });
+    register(room);
+    srv.markDisconnected(room, 0);
+    check("D: progress stamped 0.90", room.seats[0].departedProgress === 0.90, "got " + room.seats[0].departedProgress);
+    srv.expireGrace(room, 0);
+    srv.recordFinishedMatch(room, [95, 60, 30]);
+    await settle(room.matchKey, 3);
+    const rows = rowsFor(room.matchKey);
+    const aRow = rows.find((r) => r.user_id === "user-b90a");
+    check("D: three rows recorded (departed seat included at 90%)", rows.length === 3, "got " + rows.length);
+    check("D: departed seat's own row is a LOSS", !!aRow && aRow.result === "loss", JSON.stringify(aRow));
+    check("D: ranked loss lands for the departed seat", stats("user-b90a").losses === 1 && stats("user-b90a").played === 1);
+    unregister(room);
+  }
+
   console.log("\n" + passed + " passed, " + failed + " failed");
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });
