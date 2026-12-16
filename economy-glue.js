@@ -8,6 +8,13 @@ const FX_PRODUCTS=new Set(Object.values(FX_SKU));
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=false,requireHealth=false,clock=()=>Date.now(),logger=console}={}){
  let flushing=false,ready=!requireHealth;const rate=new Map(),seen=new Map(),active=new Set(),pendingFree=new Map();
+ // V159: kh_econ_core('init') only creates the wallet (+ one-time welcome grant) and is idempotent. Once it has
+ // succeeded for a uid in this process the wallet exists (wallets are never deleted), so later requests skip that
+ // round trip: snapshot 2 -> 1 DB call, buy/daily 4 -> 2. A NO_WALLET answer (should never happen) re-runs init and
+ // retries the SAME idempotent event once. Bounded; lost on restart (then init simply runs again).
+ const walletReady=new Set();
+ async function ensureWallet(uid,force){if(!force&&walletReady.has(uid))return;if(typeof econ.core==='function')await econ.core('init',uid,'init');else await econ.init(uid);if(walletReady.size>=50000)walletReady.clear();walletReady.add(uid)}
+ async function withWallet(uid,fn){await ensureWallet(uid);try{return await fn()}catch(e){if(String(e?.message||e).includes('NO_WALLET')){walletReady.delete(uid);await ensureWallet(uid,true);return fn()}throw e}}
  function available(){return !!econ&&ready}
  function health(){return available()?'ready':econ?'pending':'off'}
  function withCatalog(snapshot){return {...snapshot,fxCatalogVersion:FX_CATALOG_VERSION}}
@@ -61,7 +68,38 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
    void flushOutbox();return true
   }catch(e){logger.error('[econ] settlement queue failed; NO award attempted',String(e.message));return false}
  }
- function limited(uid,op){const now=clock(),old=rate.get(uid)||{at:now,n:0};if(now-old.at>60000){old.at=now;old.n=0}old.n++;rate.set(uid,old);if(rate.size>10000){for(const [k,v] of rate){if(now-v.at>60000)rate.delete(k)}while(rate.size>10000)rate.delete(rate.keys().next().value)}return old.n>(op==='snapshot'?40:20)}
+ /* V159 R2 (F1) + R2 Closure (A1): two independent per-ACCOUNT budgets (keyed by the authenticated uid, so
+    extra sockets or reconnects never add budget), sliding 60 s windows:
+      money — buy, daily, mission, consume_local_fx: 20 per minute (unchanged ceiling for money operations);
+      read  — snapshot, missions and any other op: 60 per minute (V158 shared ONE counter, so store/wallet reads
+              used up the purchase budget: ~9 buys/min in practice).
+    A money op whose event id belongs to an operation that was ADMITTED and actually reached the database
+    (in flight, or executed) is a RETRY of the same intent: the database answers it idempotently without
+    charging, so it is billed to the read budget instead — a player whose reply was lost can always learn
+    the outcome even with a full money budget.
+    A1 closure: an event is registered ONLY at the moment its database call is made (beginEvent, after all
+    validation), never at admission time. A request refused by this limiter, refused by validation, or
+    definitively refused by the database (insufficient funds, no stock, conflict...) leaves NO record, so
+    resending it is a brand-new money operation — invalid or rejected requests never become free retries.
+    An ambiguous database error (timeout, connection loss) keeps the in-flight record: the operation was
+    admitted and may have executed, so its retry stays read-billed and the database decides the outcome. */
+ const MONEY_OPS=new Set(['buy','daily','mission','consume_local_fx']),BUDGET={money:20,read:60},eventLog=new Map();
+ const EVENT_TTL=600000,DEFINITIVE_REFUSAL=new Set(['INSUFFICIENT_COINS','ALREADY_OWNED','NO_STOCK','MISSION_INCOMPLETE','TIER_LOCKED','BAD_EVENT','EVENT_CONFLICT','NO_WALLET']);
+ function opEventKey(uid,m){return MONEY_OPS.has(m.op)&&typeof m.event==='string'&&UUID.test(m.event)?uid+'|'+m.op+'|'+m.event:null}
+ function eventRec(k){if(!k)return null;const r=eventLog.get(k);if(!r)return null;if(clock()-r.ts>=EVENT_TTL){eventLog.delete(k);return null}return r}
+ function isRetry(k){return !!eventRec(k)}
+ function beginEvent(k){if(!k||eventRec(k))return;eventLog.set(k,{st:'inflight',ts:clock()});if(eventLog.size>100000){const now=clock();for(const [x,r] of eventLog){if(now-r.ts>=EVENT_TTL)eventLog.delete(x)}while(eventLog.size>100000)eventLog.delete(eventLog.keys().next().value)}}
+ function completeEvent(k){const r=k&&eventLog.get(k);if(r){r.st='executed';r.ts=clock()}}
+ function failEvent(k,code){if(!k)return;if(DEFINITIVE_REFUSAL.has(code)){eventLog.delete(k);return}const r=eventLog.get(k);if(r&&r.st!=='executed')r.ts=clock()}
+ function limited(uid,op,m){
+  const k=m?opEventKey(uid,m):null,bucket=MONEY_OPS.has(op)&&!isRetry(k)?'money':'read',now=clock(),id=uid+'|'+bucket;
+  let w=rate.get(id);if(!w){w=[];rate.set(id,w)}
+  while(w.length&&now-w[0]>=60000)w.shift();
+  if(w.length>=BUDGET[bucket])return true;   // refused requests do not consume budget and register nothing
+  w.push(now);
+  if(rate.size>20000){for(const [x,v] of rate){if(!v.length||now-v[v.length-1]>=60000)rate.delete(x)}while(rate.size>20000)rate.delete(rate.keys().next().value)}
+  return false;
+ }
  function errorCode(e){const m=String(e?.message||e);for(const c of ['INSUFFICIENT_COINS','ALREADY_OWNED','MISSION_INCOMPLETE','NO_STOCK','BAD_EVENT','EVENT_CONFLICT','TIER_LOCKED','NO_WALLET'])if(m.includes(c))return c;return 'ECONOMY_TEMPORARY'}
  async function handleEcon(ws,m,send,validateToken){
   const reply=(o)=>send(ws,{t:'econ',req:typeof m.req==='string'?m.req.slice(0,96):'',...o});
@@ -69,12 +107,13 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
   const token=typeof m.authToken==='string'&&m.authToken.length<=2000?m.authToken:'';let uid;
   try{uid=await validateToken(token)}catch{return reply({ok:false,error:'AUTH'})}
   if(!uid||!UUID.test(uid))return reply({ok:false,error:'AUTH'});
-  if(limited(uid,m.op))return reply({ok:false,error:'RATE_LIMIT'});
+  if(limited(uid,m.op,m))return reply({ok:false,error:'RATE_LIMIT'});
+  const evKey=opEventKey(uid,m);
   try{
    let result;
    switch(m.op){
-    case 'snapshot':return reply({ok:true,snapshot:withCatalog(await econ.init(uid))});
-    case 'daily':await econ.init(uid);result=await econ.daily(uid);break;
+    case 'snapshot':{await ensureWallet(uid);let snap=await econ.snapshot(uid);if(!snap){walletReady.delete(uid);await ensureWallet(uid,true);snap=await econ.snapshot(uid)}return reply({ok:true,snapshot:withCatalog(snap)})}
+    case 'daily':result=await withWallet(uid,()=>econ.daily(uid));break;
     case 'missions':return reply({ok:true,missions:await econ.rpc('kh_econ_missions',{u:uid})});
     case 'mission':if(!['daily_play3','daily_win2','weekly_play20'].includes(m.mission))return reply({ok:false,error:'BAD_MISSION'});result=await econ.mission(uid,m.mission);break;
     case 'tutorial':return reply({ok:false,error:'SERVER_EVIDENCE_REQUIRED'});
@@ -86,7 +125,7 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
      if(!fxStaging||!BUYABLE.includes(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
      if(FX_PRODUCTS.has(m.sku)&&m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||'')||![1,5,10,25].includes(m.qty))return reply({ok:false,error:'BAD_BUY'});
-     await econ.init(uid);result=await econ.buy(uid,m.sku,m.qty,'buy:'+m.event);break
+     beginEvent(evKey);result=await withWallet(uid,()=>econ.buy(uid,m.sku,m.qty,'buy:'+m.event));break
     }
     case 'consume_local_fx':{
      // CPU play is local, never evidence for a reward or a match result.
@@ -94,12 +133,13 @@ function createGlue({econ=null,outboxDir=null,publicRoomStaging=false,fxStaging=
      if(!fxStaging||!FX_PRODUCTS.has(m.sku))return reply({ok:false,error:'PRODUCT_NOT_ENABLED'});
      if(m.fxCatalogVersion!==FX_CATALOG_VERSION)return reply({ok:false,error:'FX_UPDATE_REQUIRED'});
      if(!UUID.test(m.event||''))return reply({ok:false,error:'BAD_EVENT'});
-     result=await econ.consume(uid,m.sku,'local-fx:'+m.event);break
+     beginEvent(evKey);result=await econ.consume(uid,m.sku,'local-fx:'+m.event);break
     }
     default:return reply({ok:false,error:'BAD_OP'})
    }
+   completeEvent(evKey);
    return reply({ok:true,result,snapshot:withCatalog(await econ.snapshot(uid))})
-  }catch(e){return reply({ok:false,error:errorCode(e)})}
+  }catch(e){const code=errorCode(e);failEvent(evKey,code);return reply({ok:false,error:code})}
  }
  async function consumeFx(uid,fxName,event,matchId,fxCatalogVersion){
   if(fxCatalogVersion!==FX_CATALOG_VERSION||!available()||!fxStaging||!UUID.test(uid||'')||!UUID.test(event||'')||!UUID.test(matchId||'')||!Object.hasOwn(FX_SKU,fxName))return false;
