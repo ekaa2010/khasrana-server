@@ -27,7 +27,7 @@ function cleanTheme(t) {
 }
 
 const PORT = process.env.PORT || 8080;
-const SERVER_VERSION = 159;
+const SERVER_VERSION = 160;
 // Seat-recovery grace: how long a disconnected human seat stays reserved
 // for a token rejoin before it converts to a permanent bot (in-match) or
 // is freed (lobby). Overridable for tests.
@@ -178,6 +178,8 @@ const tourneyGlue = require("./tourney-glue").createTourneyGlue({
     return room;
   }
 });
+// V160: البحث عن خصم (matchmaking) — quick + ranked 1v1. See matchmaking.js.
+let matchmaker = null;   // created after the helpers it needs are defined (see initMatchmaker below)
 const tokenCache = new Map();
 // Token-cache hygiene (audit T19): entries already expire after 5 minutes
 // (the freshness window validateToken honours), but expired entries used
@@ -1363,6 +1365,7 @@ function recordFinishedMatch(room, totals) {
   // only, idempotent on room.matchKey, outbox-retried. Never throws.
   try { economyGlue.settleFreeMatch(room, totals, plan); } catch (e) { console.warn("[econ] settle hook failed", e.message); }
   try { tourneyGlue.onMatchEnd(room, totals, plan); } catch (e) { console.warn("[tny] hook failed", e.message); }
+  try { if (room.mm) matchmaker.onMatchEnd(room, recordingOutcome(room, totals, plan).results).catch((e) => console.warn("[mm] rating hook failed", e && e.message)); } catch (e) { console.warn("[mm] rating hook failed", e.message); }
 }
 
 // Apply one play (human, bot, or the turn-timer auto-play) and broadcast.
@@ -1781,6 +1784,10 @@ wss.on("connection", (ws, req) => {
 
     if (m.t === "econ") { economyGlue.handleEcon(ws, m, send, validateToken); return; }
     if (m.t === "tny") { tourneyGlue.handle(ws, m, send, validateToken); return; }
+    if (m.t === "mm") {
+      if (myRoom && rooms.get(myRoom.code) === myRoom && seatOf(myRoom, ws) >= 0) return err("انت موجود في غرفة بالفعل — اخرج منها الأول.", "already-in-room");
+      matchmaker.handle(ws, m, clientIp); return;
+    }
 
     if (m.t === "list") {
       const open = [];
@@ -1868,12 +1875,14 @@ wss.on("connection", (ws, req) => {
       }
       const free = room.seats.findIndex((s) => !s.name);
       if (free < 0) return err("الغرفة دي كاملة.", "full");
+      if (room.mm) { const why = matchmaker.admit(room, m); if (why) return err(why, "no-room"); }
       room.seats[free] = { name: cleanName(m.name), token: newToken(), memberId: newToken(), ws, connected: true, avatar: cleanAvatar(m.avatar), dcAt: null, graceTimer: null };
       attachAuth(room, free, m);
       myRoom = room;
       room.lastActivity = Date.now();
       send(ws, { t: "joined", code: room.code, seat: free, token: room.seats[free].token, size: room.size });
       broadcastLobby(room);
+      if (room.mm) matchmaker.afterJoin(room);
       return;
     }
 
@@ -2115,6 +2124,7 @@ wss.on("connection", (ws, req) => {
   });
 
   ws.on("close", () => {
+    try { if (matchmaker) matchmaker.onClose(ws); } catch { }
     try {
       if (!myRoom || rooms.get(myRoom.code) !== myRoom) return;
       const seat = seatOf(myRoom, ws);
@@ -2244,6 +2254,15 @@ setInterval(() => {
 if (require.main === module) {
   server.listen(PORT, () => console.log("Khasrana server listening on :" + PORT));
 }
+function initMatchmaker() {
+  if (matchmaker) return matchmaker;
+  matchmaker = require("./matchmaking").createMatchmaker({
+    rooms, newCode, newToken, cleanName, cleanAvatar, cleanTurnTime, cleanTheme, validateToken, send,
+    sbUrl: SB_URL, serviceKey: SB_SERVICE_KEY, startMatch, matchStartBlocked,
+  });
+  return matchmaker;
+}
+initMatchmaker();
 module.exports = {
   recordMatchForSeat, publicState, SERVER_VERSION,
   // V157 review: test hooks for the frozen recording outcome.
